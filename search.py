@@ -36,12 +36,24 @@ class Candidate:
 
 
 @dataclass
+class Passage:
+    text: str
+    heading: str
+    columns: str | None = None
+
+    @property
+    def context(self) -> str:
+        return " ".join(filter(None, (self.heading, self.columns, self.text)))
+
+
+@dataclass
 class Page:
     title: str
-    sentences: list[str]
+    passages: list[Passage]
     published: date | None
     replaced: bool
     superseded: bool = False
+    final_url: str = ""
 
 
 def public_socket(address):
@@ -211,34 +223,69 @@ def page_date(soup) -> date | None:
     return as_date(label[1]) if label else None
 
 
+def visible_passages(body):
+    """Keep local context separate from the quoted text of a passage."""
+    headings = {}
+    table = None
+    columns = caption = ""
+    blocks = body.find_all(["h2", "h3", "h4", "h5", "h6", "p", "li", "tr", "dd",
+                            "blockquote", "figcaption", "pre", "div"])
+    for block in blocks or [body]:
+        if block.name == "div" and block.find(["div", "p", "ul", "ol", "table", "section", "article",
+                                               "h1", "h2", "h3", "h4", "h5", "h6"]):
+            continue
+        if block.find_parent("tr"):
+            continue
+        text = clean(block.get_text())
+        unsafe = INSTRUCTION.search(text)
+        if not unsafe and block.string is None:
+            unsafe = INSTRUCTION.search(clean(block.get_text(" ", strip=True)))
+        if block.name in {"h2", "h3", "h4", "h5", "h6"}:
+            level = int(block.name[1])
+            headings = {k: v for k, v in headings.items() if k < level}
+            if not unsafe:
+                if re.search(r"\d", text) and not block.find("a"):
+                    yield Passage(text, " / ".join(headings.values()))
+                headings[level] = text[:160]
+            continue
+        heading = " / ".join(headings.values())
+        if block.name == "tr":
+            parent = block.find_parent("table")
+            if parent is not table:
+                table, columns, caption = parent, "", ""
+                if table and table.caption:
+                    label = clean(table.caption.get_text(" ", strip=True))
+                    if not INSTRUCTION.search(label) and not INSTRUCTION.search(clean(table.caption.get_text())):
+                        caption = label[:160]
+            cells = block.find_all(["th", "td"], recursive=False)
+            values = [clean(cell.get_text(" ", strip=True)) for cell in cells]
+            row = " | ".join(values)
+            unsafe = unsafe or any(INSTRUCTION.search(value) for value in values)
+            if cells and all(cell.name == "th" for cell in cells):
+                # Bound the context replicated across rows of very wide tables.
+                columns = "" if unsafe or len(row) > 1024 else row
+            elif not unsafe and any(values):
+                yield Passage(row, " ".join(filter(None, (heading, caption))), columns)
+            continue
+        if unsafe:
+            continue
+        link = block.find("a")
+        if link and clean(link.get_text()) == text:
+            continue
+        for line in re.split(r"(?<=[.!?。])\s+", text):
+            if line and not INSTRUCTION.search(line) and not line.endswith("..."):
+                yield Passage(line, heading)
+
+
 def read_page(html: str) -> Page:
     soup = visible_html(html)
     heading = soup.find("h1") or soup.title
     title = clean(heading.get_text(" ", strip=True)) if heading else ""
     body = soup.find("main") or soup.find("article") or soup.body or soup
-    blocks = body.select("p, li, tr, dd, blockquote, figcaption")
-    texts = []
-    for block in blocks or [body]:
-        if block.name == "tr":
-            # Preserve table context for /inspect and /open instead of quoting flat cells.
-            continue
-        text = block.get_text()
-        link = block.find("a")
-        if link and link.get_text().strip() == text.strip():
-            continue
-        texts.append(text)
-    sentences = []
-    for block in texts:
-        block = clean(block)
-        if INSTRUCTION.search(block):
-            continue
-        for line in re.split(r"(?<=[.!?。])\s+", block):
-            if 12 <= len(line) <= 228 and not INSTRUCTION.search(line) and not line.endswith("..."):
-                sentences.append(line)
     opening = body.get_text(" ", strip=True)[:450]
     replaced = bool(REPLACED.search(title + " " + opening))
     superseded = bool(SUPERSESSION_NOTICE.search(opening))
-    return Page(title, sentences, page_date(soup), replaced, superseded)
+    return Page(title, list(visible_passages(body)), page_date(soup), replaced, superseded)
 
 
 def discovery_rows(base: str, body: str) -> list[dict]:
@@ -277,14 +324,30 @@ def web_search(query: str) -> list[dict]:
 @lru_cache(maxsize=64)
 def public_rows(query: str, window: int) -> list[dict]:
     terms = words(query)
-    for providers in ("yahoo,duckduckgo,brave", "yahoo,mojeek,wikipedia"):
+    weak = []
+    for providers in ("yahoo,duckduckgo,brave", "mojeek,wikipedia,bing"):
         try:
             rows = DDGS(timeout=3).text(query, max_results=14, backend=providers)
-        except DDGSException:
+        except (DDGSException, OSError, ValueError):
             continue
-        if any(terms & words(f"{row.get('title', '')} {row.get('body', '')}") for row in rows):
-            return rows
+        rows = [row for row in rows or [] if isinstance(row, dict)]
+        overlap = max((len(terms & words(f"{r.get('title', '')} {r.get('body', '')}"))
+                       for r in rows), default=0)
+        if overlap >= min(2, len(terms)):
+            return rows + weak
+        if overlap:
+            weak.extend(rows)
+    if weak:
+        return weak
     raise SearchError("blocked", "Public search providers returned no usable response.")
+
+
+def source_key(url: URL) -> URL:
+    # Normalize for comparison only. Signed links and document parameters
+    # must be sent and returned exactly as supplied.
+    tracking = [key for key in url.query
+                if key.lower().startswith("utm_") or key.lower() in {"gclid", "fbclid"}]
+    return url.with_fragment(None).without_query_params(*tracking)
 
 
 def candidates(rows: list[dict], base: str) -> list[Candidate]:
@@ -308,7 +371,7 @@ def candidates(rows: list[dict], base: str) -> list[Candidate]:
             summary = ""
         stamp = row.get("date") or row.get("published_at") or row.get("updated_at")
         published = stamp if isinstance(stamp, date) else as_date(stamp)
-        key = url.with_fragment(None)
+        key = source_key(url)
         found.setdefault(key, Candidate(address, title[:150], summary, published))
     return list(found.values())
 
@@ -343,8 +406,21 @@ def interests(role: str | None) -> tuple[set[str], str]:
     return expanded, hints[0] if len(hints) == 1 else ""
 
 
+def expansion(query: str) -> str:
+    """One additional public query at most, built only from the original topic."""
+    terms = words(query)
+    if VERSION.search(query) or terms & {"sdk", "api", "changelog"}:
+        return "official documentation"
+    if terms & {"revenue", "profit", "earnings", "expenses", "assets", "dividend"}:
+        return "annual report"
+    if YEAR.search(query) or len(terms) >= 5:
+        return "official"
+    return ""
+
+
 async def discover_public(query: str, hint: str) -> list[Candidate]:
     queries = [query]
+    hint = hint or expansion(query)
     if hint and not words(hint) <= words(query):
         queries.insert(0, f"{query} {hint}")
 
@@ -356,21 +432,21 @@ async def discover_public(query: str, hint: str) -> list[Candidate]:
     ), return_exceptions=True)
     pools = []
     for rows in responses:
-        if isinstance(rows, (SearchError, TimeoutError)):
+        if isinstance(rows, (SearchError, OSError, DDGSException)):
             continue
         if isinstance(rows, BaseException):
             raise rows
         pools.append(candidates(rows, ""))
     if not pools:
-        raise responses[0]
+        raise SearchError("blocked", "Public search providers returned no usable response.")
 
-    # Reserve space for each pool within the same 14-page fetch budget.
+    # Interleave for tie-breaking. Score the union before the fetch cutoff.
     found = {}
     for group in zip_longest(*pools):
         for lead in group:
             if lead:
-                found.setdefault(URL(lead.url).with_fragment(None), lead)
-    return list(found.values())[:14]
+                found.setdefault(source_key(URL(lead.url)), lead)
+    return list(found.values())
 
 
 def source_trust(url: URL, text: str, verified: bool) -> float:
@@ -388,8 +464,111 @@ def source_trust(url: URL, text: str, verified: bool) -> float:
     return round(max(0.05, min(trust, 1.0)), 2)
 
 
-def rank(candidate: Candidate, page: Page | None, terms: set[str], role: set[str],
+def subject_phrase(query: str) -> str:
+    quoted = re.search(r'["“]([^"”]{1,100})["”]', query)
+    if quoted:
+        return quoted[1].casefold()
+    # A capitalized name can occur after a question word. Match whole words.
+    names = re.findall(r"\b[A-Z][\w-]*(?:\s+[A-Z][\w-]*)*", query)
+    for name in names:
+        parts = [part for part in name.casefold().split()
+                 if part not in STOP and not YEAR.fullmatch(part) and not VERSION.fullmatch(part)]
+        if parts:
+            return " ".join(parts)
+    return ""
+
+
+def release_numbers(text: str):
+    return {tuple(map(int, value.split("."))) for value in VERSION.findall(text)}
+
+
+def topic_words(text: str) -> set[str]:
+    # Keep releases atomic so v3.20 does not partially match version 3.2.
+    if not re.search(r"\d", text):
+        return words(text)
+    text = VERSION.sub(lambda m: "v" + m[1].replace(".", "_"), text)
+    return words(YEAR.sub(r"\1", text))
+
+
+class Topic:
+    def __init__(self, query: str):
+        self.terms = topic_words(query)
+        self.years = set(YEAR.findall(query))
+        self.versions = release_numbers(query)
+        phrase = subject_phrase(query)
+        self.brand = re.sub(r"[\s-]+", "", phrase)
+        self.entity = re.compile(r"(?<!\w)" + re.escape(phrase) + r"(?!\w)", re.I) if phrase else None
+
+    def match(self, text: str) -> float:
+        score = 0.0
+        if self.entity and self.entity.search(text):
+            score += 1.6
+        if self.years:
+            years = set(YEAR.findall(text))
+            if years:
+                score += 2.0 if years & self.years else -1.5
+        if self.versions:
+            versions = release_numbers(text)
+            if versions:
+                score += 2.5 if versions & self.versions else -1.5
+        return score
+
+
+def host_match(url: URL, topic: Topic) -> bool:
+    labels = set(url.host.split(".")[:-1]) - {"www", "docs", "support", "blog", "developer", "api"}
+    if topic.brand:
+        return any(label.replace("-", "") == topic.brand for label in labels)
+    return bool(labels & topic.terms)
+
+
+def priority(item: Candidate, topic: Topic, role: set[str]) -> float:
+    """First pass over every listing, including the path of sparse results."""
+    url = URL(item.url)
+    label = f"{item.title} {unquote(url.path).replace('_', ' ')} {url.host}"
+    tokens = topic_words(label)
+    summary = topic_words(item.summary)
+    score = len(tokens & topic.terms) + 0.5 * len((summary - tokens) & topic.terms)
+    score += min(3, len((tokens | summary) & role))
+    score += 2 * source_trust(url, item.title + " " + item.summary, False)
+    score += 1.2 * host_match(url, topic)
+    return score + topic.match(label)
+
+
+def excerpt(passage: Passage, terms: set[str]) -> str:
+    """Bound the explanation without presenting partial table rows as complete."""
+    text = passage.text
+    if passage.columns is not None:
+        table = " / ".join(filter(None, (passage.heading, passage.columns, text)))
+        if passage.columns and len(table) <= 228:
+            return "Table: " + table
+        return "Open the matching table for column labels and values."
+    if len(text) > 228:
+        # Prefer a contiguous window with several distinct terms over an
+        # isolated mention at the start of a long paragraph.
+        def relevance(start):
+            window = text[start:start + 220]
+            return len(terms & topic_words(window)), bool(re.search(r"\d", window))
+
+        starts = range(0, len(text) - 220, 110)
+        start = max((*starts, len(text) - 220), key=relevance)
+        end = start + 220
+        if start and not text[start - 1].isspace():
+            boundary = text.find(" ", start, start + 32)
+            if boundary >= 0:
+                start = boundary + 1
+        if end < len(text) and not text[end].isspace():
+            boundary = text.rfind(" ", end - 32, end)
+            if boundary >= 0:
+                end = boundary
+        text = ("…" if start else "") + text[start:end] + ("…" if end < len(text) else "")
+    if passage.heading and len(passage.heading) + len(text) <= 220:
+        return f'{passage.heading} — “{text}”'
+    return f'“{text}”'
+
+
+def rank(candidate: Candidate, page: Page | None, topic: Topic, role: set[str],
          today: date, max_age: int | None, *, role_discovery: bool = False) -> tuple[float, dict] | None:
+    terms = topic.terms
     url = web_url(candidate.url)
     title = page.title if page and page.title else candidate.title
     if INSTRUCTION.search(title):
@@ -401,50 +580,57 @@ def rank(candidate: Candidate, page: Page | None, terms: set[str], role: set[str
     if max_age and (age is None or age > max_age):
         return None
 
-    # Snippets can qualify inaccessible documents as leads, never as evidence.
-    context = words(title + " " + unquote(url.path).replace("_", " ") + " " + url.host)
+    # Listing text can qualify an inaccessible lead, never serve as a quotation.
+    label = f"{title} {unquote(url.path).replace('_', ' ')} {url.host}"
+    context = topic_words(label)
     if not page:
-        context.update(words(candidate.summary))
-    best = ""
-    best_score = 0.0
+        context.update(topic_words(candidate.summary))
+    best = None
+    best_score = float("-inf")
     best_terms = set()
-    for sentence in page.sentences if page else ():
-        tokens = words(sentence)
-        matched = terms & tokens
-        # A role-specific fact may rely on the heading for its subject.
-        role_hits = len(role & tokens)
+    covered = set()
+    for passage in page.passages if page else ():
+        text = passage.text
+        if text.endswith("?"):
+            continue
+        tokens = topic_words(text)
+        local = tokens | topic_words(passage.heading) | topic_words(passage.columns or "")
+        matched = terms & local
+        role_hits = len(role & local)
+        numeric = bool(re.search(r"\d", text))
         if not matched and not (role_hits and terms <= context):
             continue
-        if sentence.endswith("?") or len(tokens) < 3:
+        if len(tokens) < 3 and not (numeric or passage.columns or role_hits):
             continue
-        score = (len(matched) + 0.65 * min(3, role_hits)
-                 + 0.25 * bool(re.search(r"\d", sentence)) + 0.3 * sentence.endswith(".")
-                 - len(sentence) / 1000)
+        covered.update(matched)
+        score = (len(matched) + 0.5 * len(terms & tokens)
+                 + 0.65 * min(3, role_hits) + 0.65 * numeric
+                 + topic.match(passage.context)
+                 - min(len(text), 228) / 1000)
         if score > best_score:
-            best, best_score, best_terms = sentence, score, tokens
+            best, best_score, best_terms = passage, score, local
 
     coverage = len(terms & (context | best_terms)) / len(terms)
     if coverage < 0.25:
         return None
     support = len(terms & best_terms) / len(terms)
-    if support < 0.3 and not (role & best_terms):
-        best = ""
+    if support < 0.3 and not (role & best_terms or terms <= context | best_terms):
+        best = None
         support = 0
     if not best and len(terms & context) / len(terms) < 0.25:
         return None
 
     replaced = bool(REPLACED.search(title)) or bool(page and page.replaced)
     trust = source_trust(url, title + " " + candidate.summary, bool(best))
-    # Exact product labels are useful provenance signals. A substring in a
-    # tutorial domain is much weaker than a match on a whole DNS label.
-    labels = set(url.host.split(".")[:-1]) - {"www", "docs", "support", "blog", "developer"}
-    if terms & labels:
+    primary = host_match(url, topic)
+    if primary:
         trust = min(1.0, round(trust + 0.2, 2))
-    score = 3 * coverage + 1.6 * support + 2 * trust + 0.8 * bool(best)
-    score += 0.85 * bool(terms & labels)
+    evidence = best.context if best else ""
+    score = 3 * coverage + support + 2 * trust + 0.8 * bool(best)
+    score += 0.85 * primary + 0.6 * len(covered) / len(terms)
+    score += topic.match(label + " " + evidence)
+    score += 1.1 * bool(best and re.search(r"\d", best.text))
     score += 0.65 * min(3, len(role & (context | best_terms)))
-    # Role-specific evidence can rely on a heading for the subject, while a
-    # generic overview may score highly just by repeating the original query.
     if role_discovery and best and role & best_terms:
         score += 0.6
     if age is not None:
@@ -454,11 +640,12 @@ def rank(candidate: Candidate, page: Page | None, terms: set[str], role: set[str
     if replaced:
         flags.append("Possibly superseded.")
     if best:
-        flags.append(f'Source text: “{best}”')
+        detail = excerpt(best, terms)
+        flags.append("Check source for evidence." if INSTRUCTION.search(detail) else detail)
     elif page:
-        flags.append("Title or URL match. Check the page for supporting evidence.")
+        flags.append("Title or URL match only.")
     else:
-        flags.append("Search listing match. Page content unverified.")
+        flags.append("Listing only, page unverified.")
     return score, {
         "url": candidate.url, "title": title[:150],
         "date": stamp.isoformat() if stamp else None,
@@ -476,18 +663,16 @@ def version_info(title: str, url: URL):
     return None, ()
 
 
-def order_results(query: str, ranked: list[tuple[float, dict, Page | None]]) -> list[dict]:
-    years = set(YEAR.findall(query))
-    versions = [tuple(map(int, value.split("."))) for value in VERSION.findall(query)]
+def order_results(query: str, topic: Topic, ranked: list[tuple[float, dict, Page | None]]) -> list[dict]:
     history = bool(re.search(r"\b(?:historical|archived|superseded|previous versions?)\b", query, re.I))
     newest = {}
     eligible = []
     for score, hit, page in ranked:
         url = URL(hit["url"])
         series, version = version_info(hit["title"], url)
-        labels = f"{hit['title']} {url.path} {hit['date'] or ''}"
-        requested = bool(years.intersection(YEAR.findall(labels))) or any(
-            version[:len(target)] == target for target in versions
+        labels = f"{hit['title']} {url.path}"
+        requested = bool(topic.years.intersection(YEAR.findall(labels))) or any(
+            version[:len(target)] == target for target in topic.versions
         )
         if not (history or requested) and (
             SUPERSEDED.search(hit["title"]) or (page and page.superseded)
@@ -496,31 +681,47 @@ def order_results(query: str, ranked: list[tuple[float, dict, Page | None]]) -> 
         replaced = bool(REPLACED.search(hit["title"]) or (page and page.replaced))
         if version and page and not replaced:
             newest[series] = max(newest.get(series, ()), version)
-        eligible.append((score, hit, requested, replaced, series, version))
+        target = page.final_url if page and page.final_url else hit["url"]
+        eligible.append((score, hit, requested, replaced, series, version, target))
 
     results = []
-    for score, hit, requested, replaced, series, version in eligible:
+    for score, hit, requested, replaced, series, version, target in eligible:
         older = version < newest.get(series, ())
         if older and not replaced:
             hit["why"] = "Older version. " + hit["why"]
         stale = (older or replaced) and not (history or requested)
-        results.append(((requested, not stale, score), hit))
+        results.append(((not stale, score), hit, target))
     results.sort(key=lambda pair: pair[0], reverse=True)
-    return [hit for _, hit in results[:10]]
+    unique = {}
+    for _, hit, target in results:
+        unique.setdefault(source_key(URL(target)), hit)
+    return list(unique.values())[:10]
 
 
 async def fetch_page(session, candidate: Candidate, account) -> Page | None:
     try:
-        _, html = await download(session, candidate.url, account)
-        return await asyncio.to_thread(read_page, html)
+        address, html = await download(session, candidate.url, account)
+        page = await asyncio.to_thread(read_page, html)
+        page.final_url = address
+        return page
     except (aiohttp.ClientError, OSError, ValueError, LookupError):
         return None
 
 
+def rerank(query, topic, role, max_age, role_discovery, leads, pages):
+    today = datetime.now(timezone.utc).date()
+    ranked = []
+    for candidate, page in zip(leads, pages):
+        result = rank(candidate, page, topic, role, today, max_age, role_discovery=role_discovery)
+        if result:
+            ranked.append((*result, page))
+    return {"results": order_results(query, topic, ranked)}
+
+
 async def find(request: dict) -> dict:
     query = request["query"].strip()
-    terms = words(query)
-    if not terms:
+    topic = Topic(query)
+    if not topic.terms:
         return {"results": []}
     role, hint = interests(request["role"])
     max_age = (request["freshness"] or {}).get("max_age_days")
@@ -541,22 +742,13 @@ async def find(request: dict) -> dict:
         else:
             leads = await discover_public(query, hint)
 
-        def priority(item: Candidate):
-            tokens = words(item.title + " " + item.summary)
-            return 2 * len(tokens & terms) + min(3, len(tokens & role))
-
-        leads.sort(key=priority, reverse=True)
+        leads.sort(key=lambda item: priority(item, topic, role), reverse=True)
         leads = leads[:14]
         pages = await asyncio.gather(*(
             fetch_page(session, lead, account if URL(lead.url).origin() == site else None)
             for lead in leads
         ))
 
-    today = datetime.now(timezone.utc).date()
-    ranked = []
-    for candidate, page in zip(leads, pages):
-        result = rank(candidate, page, terms, role, today, max_age,
-                      role_discovery=not source and bool(hint))
-        if result:
-            ranked.append((*result, page))
-    return {"results": order_results(query, ranked)}
+    # Keep the event loop responsive to the server deadline on long documents.
+    return await asyncio.to_thread(rerank, query, topic, role, max_age,
+                                   not source and bool(hint), leads, pages)
