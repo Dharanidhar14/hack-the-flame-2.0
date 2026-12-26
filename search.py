@@ -24,6 +24,7 @@ import aiohttp
 import diagnostics
 import official
 import tavily
+import api_catalog
 from extract import _has_injection
 from bs4 import BeautifulSoup
 from dateutil.parser import parse
@@ -354,6 +355,7 @@ class Page:
     superseded: bool = False
     final_url: str = ""
     truncated: bool = False
+    catalog_symbol: str = ""
 
 
 def public_socket(address):
@@ -448,6 +450,7 @@ async def _download_ex(
     account=None,
     *,
     timeout_seconds: float | None = None,
+    no_redirect=False,
 ) -> tuple[str, str, bool]:
     """Download HTML (bounded preview), text/JSON, or complete PDF with verified TLS and no bypasses."""
     url = web_url(address)
@@ -462,6 +465,8 @@ async def _download_ex(
             headers = _request_headers(url, origin, account)
             async with session.get(url, headers=headers, allow_redirects=False) as response:
                 if response.status in {301, 302, 303, 307, 308}:
+                    if no_redirect:
+                        raise ValueError("Catalog redirect")
                     location = response.headers.get("Location", "")
                     if not location:
                         raise ValueError("Redirect missing Location")
@@ -683,7 +688,7 @@ def visible_passages(body):
                 yield Passage(line, heading)
 
 
-def read_page(html: str) -> Page:
+def read_page(html: str, catalog_symbol: str = "") -> Page:
     soup = visible_html(html)
     heading = soup.find("h1") or soup.title
     title = clean(heading.get_text(" ", strip=True)) if heading else ""
@@ -691,7 +696,18 @@ def read_page(html: str) -> Page:
     opening = body.get_text(" ", strip=True)[:450]
     replaced = bool(REPLACED.search(title + " " + opening))
     superseded = bool(SUPERSESSION_NOTICE.search(opening))
-    return Page(title, list(visible_passages(body)), page_date(soup), replaced, superseded)
+    page = Page(title, list(visible_passages(body)), page_date(soup), replaced, superseded)
+    if catalog_symbol:
+        signature = body.find("dt", id=catalog_symbol)
+        definition = signature.find_next_sibling() if signature else None
+        if definition and definition.name == "dd":
+            text = clean(definition.get_text(" ", strip=True))[:1200]
+            label = signature.get_text("", strip=True)
+            if (catalog_symbol in label and len(words(text)) >= 4
+                    and not INSTRUCTION.search(label + " " + text)
+                    and not _has_injection(label + " " + text)):
+                page.catalog_symbol = catalog_symbol
+    return page
 
 
 def discovery_rows(base: str, body: str) -> list[dict]:
@@ -1601,6 +1617,26 @@ def rerank(query, topic, role, max_age, role_discovery, leads, pages):
     return {"results": order_results(query, topic, ranked)}
 
 
+async def _catalog_page(session, lead, deadline):
+    try:
+        url, html, truncated = await _download_ex(
+            session, lead.url, timeout_seconds=max(.1, deadline - time.monotonic()), no_redirect=True)
+        page = await asyncio.to_thread(read_page, html, lead.title)
+        page.final_url, page.truncated = url, truncated
+        return page
+    except (aiohttp.ClientError, _AccessDeniedError, OSError, LookupError, ValueError):
+        return None
+
+
+def _catalog_verified(name, page, hit):
+    if not page or page.replaced or page.superseded or not hit:
+        return False
+    if any(t in hit["why"] for t in ("Title or URL match only.", "Listing only, page unverified.",
+                                      "Check source for evidence.", "Possibly superseded.")):
+        return False
+    return page.catalog_symbol == name
+
+
 async def find(request: dict) -> dict:
     deadline = time.monotonic() + FIND_TOTAL_BUDGET_SECONDS
     query = request["query"].strip()
@@ -1641,7 +1677,12 @@ async def find(request: dict) -> dict:
             off_leads: list[Candidate] = []
             off_used: list[str] = []
             off_deadline = min(deadline - 5.0, time.monotonic() + 4.5)
-            if off_deadline > time.monotonic() + 0.5:
+            names = () if "account" in request or "source" in request else api_catalog.symbols(query)
+            catalog = await api_catalog.lookup(session, names, off_deadline, _search_user_agent())
+            if catalog:
+                off_leads = [Candidate(u, n) for u, n in catalog.items()]
+                off_used = ["sphinx"]
+            elif off_deadline > time.monotonic() + 0.5:
                 off_leads, off_used = await official.resolve(
                     session,
                     query,
@@ -1656,6 +1697,7 @@ async def find(request: dict) -> dict:
                 off_leads = _merge_candidates([off_leads])
                 off_fetch_deadline = max(time.monotonic() + 0.5, min(deadline - 4.0, time.monotonic() + 4.0))
                 off_pages = await asyncio.gather(*(
+                    _catalog_page(session, lead, off_fetch_deadline) if catalog else
                     fetch_page(session, lead, None, deadline=off_fetch_deadline)
                     for lead in off_leads
                 ))
@@ -1670,6 +1712,14 @@ async def find(request: dict) -> dict:
                         ("Title or URL match only.", "Listing only, page unverified.")
                     ):
                         official_sufficient = True
+                if catalog:
+                    eligible = rerank(query, topic, role, max_age, False, off_leads, off_pages)
+                    hits = {hit["url"]: hit for hit in eligible["results"]}
+                    off_leads = [lead for lead, page in zip(off_leads, off_pages)
+                                 if _catalog_verified(catalog[lead.url], page, hits.get(lead.url))]
+                    official_sufficient = len(off_leads) == len(catalog)
+                elif len(names) == 2:
+                    official_sufficient = False
                 if official_sufficient:
                     leads = off_leads
                     diagnostics.search_outcome(
