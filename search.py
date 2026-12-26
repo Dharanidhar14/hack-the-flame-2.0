@@ -1090,6 +1090,7 @@ async def discover_public(
     session: aiohttp.ClientSession | None = None,
     official_leads: list[Candidate] | None = None,
     official_sources: int = 0,
+    prefer_advanced: bool = False,
 ) -> list[Candidate]:
     now = time.monotonic()
     disc_deadline = now + DISCOVERY_BUDGET_SECONDS if deadline is None else min(deadline, now + DISCOVERY_BUDGET_SECONDS)
@@ -1116,6 +1117,7 @@ async def discover_public(
             deadline=tav_deadline,
             user_agent=_search_user_agent(),
             as_date_fn=as_date,
+            **({"prefer_advanced": True} if prefer_advanced else {}),
         )
         tavily_credits += t_resp.credits
         tavily_reason = t_resp.reason
@@ -1688,6 +1690,9 @@ async def find(request: dict) -> dict:
                         extra_kw["official_leads"] = off_leads
                     if "official_sources" in sig_params:
                         extra_kw["official_sources"] = len(off_used)
+                    if ("prefer_advanced" in sig_params and tavily.advanced_enabled()
+                            and "source" not in request and "account" not in request):
+                        extra_kw["prefer_advanced"] = True
                     leads = await discover_public(
                         query,
                         hint,

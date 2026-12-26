@@ -29,6 +29,7 @@ COOLDOWN_TRANSIENT_SECONDS = 15.0
 COOLDOWN_RATELIMIT_SECONDS = 60.0
 COOLDOWN_AUTH_OR_QUOTA_SECONDS = 300.0
 REQUEST_TIMEOUT_SECONDS = 4.5
+MIN_ADVANCED_SECONDS = 3.0
 
 _ENABLE_VALUES = frozenset({"1", "true", "yes", "on"})
 _PRIVATE_QUERY_RE = re.compile(
@@ -83,6 +84,11 @@ def is_enabled() -> bool:
     return flag in _ENABLE_VALUES and bool(_api_key())
 
 
+def advanced_enabled() -> bool:
+    """Opt in to Advanced for the original public discovery query."""
+    return os.environ.get("TRUSTSEARCH_TAVILY_ADVANCED", "").strip().lower() in _ENABLE_VALUES
+
+
 def credits_used() -> int:
     with _LOCK:
         return _CREDITS_USED
@@ -116,14 +122,17 @@ def _set_cooldown(reason: str, seconds: float) -> None:
         _COOLDOWN_REASON = reason
 
 
-def _reserve_credit() -> bool:
+def _reserve_search(prefer_advanced: bool) -> int:
+    """Reserve the request's full cost atomically, using Basic if only one credit remains."""
     global _CREDITS_USED
     limit = _max_credits()
     with _LOCK:
-        if _CREDITS_USED + 1 > limit:
-            return False
-        _CREDITS_USED += 1
-        return True
+        remaining = limit - _CREDITS_USED
+        if remaining < 1:
+            return 0
+        reserved = 2 if prefer_advanced and remaining >= 2 else 1
+        _CREDITS_USED += reserved
+        return reserved
 
 
 def _reconcile_credit(reserved: int, actual: int | None) -> int:
@@ -157,8 +166,9 @@ async def search(
     deadline: float,
     user_agent: str,
     as_date_fn,
+    prefer_advanced: bool = False,
 ) -> TavilyResponse:
-    """Execute one basic Tavily Search API call (1 credit target) with strict safety guards."""
+    """Execute one Tavily call within the caller's existing deadline and credit cap."""
     if not is_enabled():
         return TavilyResponse(reason="disabled")
     if query_looks_private(query):
@@ -172,17 +182,20 @@ async def search(
     if remaining < 0.5:
         return TavilyResponse(reason="timeout")
 
-    if not _reserve_credit():
+    reserved = _reserve_search(
+        prefer_advanced and advanced_enabled() and remaining >= MIN_ADVANCED_SECONDS
+    )
+    if not reserved:
         return TavilyResponse(reason="quota_exceeded")
 
     key = _api_key()
     if not key:
-        _reconcile_credit(1, 0)
+        _reconcile_credit(reserved, 0)
         return TavilyResponse(reason="disabled")
 
     payload = {
         "query": query.strip()[:400],
-        "search_depth": "basic",
+        "search_depth": "advanced" if reserved == 2 else "basic",
         "max_results": MAX_RESULTS,
         "include_answer": False,
         "include_raw_content": False,
@@ -207,47 +220,47 @@ async def search(
             ) as resp:
                 status = resp.status
                 if status in {401, 403}:
-                    _reconcile_credit(1, 0)
+                    _reconcile_credit(reserved, 0)
                     _set_cooldown("access_denied", COOLDOWN_AUTH_OR_QUOTA_SECONDS)
                     return TavilyResponse(reason="access_denied", status=status)
                 if status == 429:
-                    _reconcile_credit(1, 0)
+                    _reconcile_credit(reserved, 0)
                     _set_cooldown("rate_limited", COOLDOWN_RATELIMIT_SECONDS)
                     return TavilyResponse(reason="rate_limited", status=status)
                 if status in {432, 433}:
-                    _reconcile_credit(1, 0)
+                    _reconcile_credit(reserved, 0)
                     _set_cooldown("quota_exceeded", COOLDOWN_AUTH_OR_QUOTA_SECONDS)
                     return TavilyResponse(reason="quota_exceeded", status=status)
                 if status != 200:
                     # Statuses other than explicit unbilled rejections may still be billed; count conservatively.
                     if status >= 500:
                         _set_cooldown("transport_error", COOLDOWN_TRANSIENT_SECONDS)
-                    return TavilyResponse(reason="transport_error", credits=1, status=status)
+                    return TavilyResponse(reason="transport_error", credits=reserved, status=status)
 
                 buf = bytearray()
                 async for chunk in resp.content.iter_chunked(65536):
                     buf.extend(chunk)
                     if len(buf) > MAX_RESPONSE_BYTES:
-                        _reconcile_credit(1, 1)
-                        return TavilyResponse(reason="transport_error", credits=1, status=status)
+                        _reconcile_credit(reserved, reserved)
+                        return TavilyResponse(reason="transport_error", credits=reserved, status=status)
                 data = json.loads(buf.decode(resp.charset or "utf-8", errors="replace"))
     except TimeoutError:
         # Request was likely sent before timeout; count the reserved credit conservatively.
-        return TavilyResponse(reason="timeout", credits=1)
+        return TavilyResponse(reason="timeout", credits=reserved)
     except aiohttp.ClientConnectorError:
         # Connection never established, so request was not transmitted.
-        _reconcile_credit(1, 0)
+        _reconcile_credit(reserved, 0)
         return TavilyResponse(reason="transport_error", credits=0)
     except (aiohttp.ClientError, OSError):
         # Mid-flight disconnect/reset is uncertain; count the reserved credit conservatively.
-        return TavilyResponse(reason="transport_error", credits=1)
+        return TavilyResponse(reason="transport_error", credits=reserved)
     except ValueError:
-        _reconcile_credit(1, 1)
-        return TavilyResponse(reason="transport_error", credits=1)
+        _reconcile_credit(reserved, reserved)
+        return TavilyResponse(reason="transport_error", credits=reserved)
 
     if not isinstance(data, dict) or not isinstance(data.get("results"), list):
-        _reconcile_credit(1, 1)
-        return TavilyResponse(reason="transport_error", credits=1, status=200)
+        _reconcile_credit(reserved, reserved)
+        return TavilyResponse(reason="transport_error", credits=reserved, status=200)
 
     usage = data.get("usage")
     raw_credits = usage.get("credits") if isinstance(usage, dict) else None
@@ -259,7 +272,7 @@ async def search(
         and raw_credits > 0
         else None
     )
-    used = _reconcile_credit(1, reported_credits)
+    used = _reconcile_credit(reserved, reported_credits)
 
     rows: list[dict[str, Any]] = []
     for item in data["results"][:MAX_RESULTS]:
