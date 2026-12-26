@@ -17,6 +17,7 @@ from typing import Any
 
 import aiohttp
 from yarl import URL
+import python_inventory
 
 # Cache TTLs for slow-changing official index JSON files (in seconds).
 INDEX_CACHE_TTL_SECONDS = 3600.0
@@ -636,6 +637,63 @@ async def resolve_github_releases(
     return [candidate_cls(str(chosen["html_url"]), f"{owner}/{repo} {rel_name}"[:150], summary, pub_date)]
 
 
+async def resolve_python_docs(session, query, *, deadline, user_agent, as_date_fn, candidate_cls):
+    """Discover official version-specific API pages from the public Sphinx inventory."""
+    version = python_inventory.requested_version(query)
+    if not version or _in_cooldown("python_docs"):
+        return []
+    cache_key = "python_docs_inventory_" + version
+    raw = _cache_get(cache_key)
+    if raw is None:
+        remaining = deadline - time.monotonic()
+        if remaining < 0.5:
+            return []
+        try:
+            async with asyncio.timeout(min(2.0, remaining)):
+                async with session.get(
+                    URL(f"https://docs.python.org/{version}/objects.inv"),
+                    headers={"User-Agent": user_agent, "Accept": "application/octet-stream"},
+                    allow_redirects=False,
+                ) as resp:
+                    if resp.status in {403, 429}:
+                        _trip_cooldown("python_docs", API_COOLDOWN_SECONDS)
+                        return []
+                    if resp.status != 200:
+                        return []
+                    buf = bytearray()
+                    async for chunk in resp.content.iter_chunked(65536):
+                        buf.extend(chunk)
+                        if len(buf) > python_inventory.MAX_COMPRESSED:
+                            return []
+                    raw = bytes(buf)
+        except (aiohttp.ClientError, OSError, TimeoutError, ValueError):
+            return []
+        if not python_inventory.parse_inventory(raw, version):
+            return []
+        _cache_set(cache_key, raw)
+    return [candidate_cls(url, f"Python {version} documentation: {name}",
+                          f"Official Python {version} documentation for {name}.", None)
+            for url, name in python_inventory.lookup(query, raw)]
+
+
+async def resolve_python_with_inventory(session, query, *, deadline, user_agent, as_date_fn, candidate_cls):
+    """Try the authoritative versioned inventory only for explicit API lookups.
+
+    Retain E's original resolver on every miss, including all explicit PEPs
+    and lifecycle queries. Do not send unrelated API queries to any extra
+    provider beyond the existing deadline budget.
+    """
+    kwargs = dict(deadline=deadline, user_agent=user_agent, as_date_fn=as_date_fn, candidate_cls=candidate_cls)
+    if not _PEP_RE.search(query) and python_inventory.requested_version(query):
+        # Reserve the remainder of the adapter's original time budget for
+        # unchanged lifecycle/PEP resolution if inventory has no match.
+        leads = await resolve_python_docs(session, query, **{
+            **kwargs, "deadline": min(deadline - 1.0, time.monotonic() + 1.7)})
+        if leads:
+            return leads
+    return await resolve_python(session, query, **kwargs)
+
+
 async def resolve(
     session: aiohttp.ClientSession,
     query: str,
@@ -658,7 +716,7 @@ async def resolve(
             as_date_fn=as_date_fn, candidate_cls=candidate_cls,
         )))
     if _PEP_RE.search(query) or (_PYTHON_RE.search(query) and (_PYTHON_VERSION_RE.search(query) or _PYTHON_LIFECYCLE_RE.search(query))):
-        tasks.append(("python", resolve_python(
+        tasks.append(("python", resolve_python_with_inventory(
             session, query, deadline=deadline, user_agent=user_agent,
             as_date_fn=as_date_fn, candidate_cls=candidate_cls,
         )))
