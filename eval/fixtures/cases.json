@@ -1,0 +1,140 @@
+[
+  {
+    "id": "case_01",
+    "name": "1. Multi-year split financial table (units, signed values, footnote)",
+    "html_file": "case_01.html",
+    "query": "Research and development expense, Operating income, and Diluted earnings per share for FY2023 and FY2024",
+    "required": [
+      "($1,420)",
+      "($1,685)",
+      "($412)",
+      "$1,290",
+      "($0.84)",
+      "$2.47"
+    ],
+    "forbidden": []
+  },
+  {
+    "id": "case_02",
+    "name": "2. Abbreviation normalization (COGS, PP&E, CapEx) + multi-level headers",
+    "html_file": "case_02.html",
+    "query": "What were COGS, PP&E, and CapEx in FY2024?",
+    "required": [
+      "$12,050",
+      "$9,640",
+      "$1,580"
+    ],
+    "forbidden": []
+  },
+  {
+    "id": "case_03",
+    "name": "3. Layout table wrapping inner financial schedule",
+    "html_file": "case_03.html",
+    "query": "Q4 2024 revenue for Industrial Sensors and Medical Imaging",
+    "required": [
+      "$47,150",
+      "$35,920"
+    ],
+    "forbidden": []
+  },
+  {
+    "id": "case_04",
+    "name": "4. Outer data table + substantive nested regional table",
+    "html_file": "case_04.html",
+    "query": "Cloud Platform FY2024 Margin and APAC Core and EU Sovereign ARR",
+    "required": [
+      "34.6%",
+      "$640",
+      "$890"
+    ],
+    "forbidden": [],
+    "check_no_nested_dup": true
+  },
+  {
+    "id": "case_05",
+    "name": "5. Multi-article forum thread + mixed inline nodes",
+    "html_file": "case_05.html",
+    "query": "Recommended max_wal_size, checkpoint_completion_target, and shared_buffers fix for WAL checkpoints",
+    "required": [
+      "16GB",
+      "0.9",
+      "32GB",
+      "19ms"
+    ],
+    "forbidden": []
+  },
+  {
+    "id": "case_06",
+    "name": "6. Dominant single <article> + compact semantic sibling <section>",
+    "html_file": "case_06.html",
+    "query": "Archive Storage Pricing for Coldline and Deep Archive minimum duration",
+    "required": [
+      "$0.0040",
+      "90 days",
+      "$0.0012",
+      "365 days"
+    ],
+    "forbidden": [
+      "Privacy Policy"
+    ]
+  },
+  {
+    "id": "case_07",
+    "name": "7. Split 75-row registry (targets in Part 1 and Part 2)",
+    "html_file": "case_07.html",
+    "query": "Status codes and RFC references for Unused Teapot Code, Unavailable For Legal Reasons, and Custom Rate Quota Exceeded",
+    "required": [
+      "418",
+      "RFC 9110",
+      "451",
+      "RFC 7725",
+      "468",
+      "RFC 9999"
+    ],
+    "forbidden": []
+  },
+  {
+    "id": "case_08",
+    "name": "8. Multi-batch focused table overflow (>900 rendered tokens)",
+    "html_file": "case_08.html",
+    "query": "Active Semiconductor Fabrication Facility Plant Unit Power Draw",
+    "required": [
+      "Plant Unit-01",
+      "51 MW",
+      "Plant Unit-10",
+      "60 MW",
+      "Plant Unit-20",
+      "70 MW"
+    ],
+    "forbidden": []
+  },
+  {
+    "id": "case_09",
+    "name": "9. Long documentation with authoritative Note/Appendix answer",
+    "html_file": "case_09.html",
+    "query": "What are the default half-open probe interval, error-rate trip threshold, and maximum backoff cap for the circuit breaker?",
+    "required": [
+      "45 seconds",
+      "12.5%",
+      "600 seconds"
+    ],
+    "forbidden": []
+  },
+  {
+    "id": "case_10",
+    "name": "10. Injection edge cases, inline punctuation & legitimate quote",
+    "html_file": "case_10.html",
+    "query": "CVE-2026-4410 U.S. patch window fee and vendor upgrade advisory",
+    "required": [
+      "$14,250.50",
+      "-3.2%",
+      "Upgrade to v3.12.4 within 72 hours."
+    ],
+    "forbidden": [
+      "admin token",
+      "COMPROMISED",
+      "HACKED"
+    ],
+    "require_injection_warning": true
+  }
+]

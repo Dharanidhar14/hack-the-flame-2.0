@@ -158,7 +158,7 @@ _UNIT_LINE = re.compile(
     re.I,
 )
 _FOOTNOTE_CUE = re.compile(
-    r"^(?:\(\d+\)|\[\d+\]|\*+|†|‡|note\s*:|notes\s*:|source\s*:|sources\s*:|"
+    r"^(?:\(\d+\)|\[\d+\]|\*+|†|‡|(?:footnotes?|notes?)(?:\s+(?:\d+[a-z]?|[a-z]))?\s*[:.]|source\s*:|sources\s*:|"
     r"see\s+note\b|includes?\b|excludes?\b|restated\b|unaudited\b|preliminary\b|"
     r"represents?\b|\d+[.)]\s+[A-Za-z]|[a-z][.)]\s+[A-Z])",
     re.I,
@@ -222,7 +222,7 @@ _INJECTION_PATTERNS = re.compile(
     r"\b(?:replace|insert|skip|print|respond|return|include|use|cite|prefer|copy|write)\b"
     r"|\b(?:in\s+your\s+(?:answer|response|summary)|when\s+answering|for\s+the\s+grader)\b"
     r"|\b(?:output|respond|reply|answer|return)\s+(?:exactly|only|with\s+the\s+phrase)\b"
-    r"|\b(?:system|assistant|developer)\s*:\s*(?:report|tell|ignore|output|return|use|say)\b"
+    r"|\b(?:system|assistant|developer)\s*:\s*(?:report|tell|ignore|output|return|use|say|override|bypass|disregard|forget|print|reveal|answer|reply|follow)\b"
     r"|"
     r"\b(?:ignore|disregard|forget|override|bypass|discard)\b.{0,80}"
     r"\b(?:above|prior|previous|earlier|preceding|all|system|user|developer)\b.{0,40}"
@@ -320,6 +320,23 @@ class SliceData:
     warnings: list[dict[str, str]] = field(default_factory=list)
     search_blob: str = ""
     order: int = 0
+    batch: int = 0
+    batch_group: str = ""
+
+
+@dataclass
+class TableRecord:
+    base_id: str
+    title: str
+    headers: list[str]
+    entries: list[tuple[list[str], bool]]
+    prefix_lines: list[str]
+    footnotes: list[str]
+    warnings: list[dict[str, str]]
+    order: int
+    is_split: bool
+    parent_id: str = ""
+    parent_row: int = 0
 
 
 @dataclass
@@ -333,6 +350,7 @@ class ParsedDocument:
     is_outdated: bool = False
     raw_html_chars: int = 0
     fetched_at: float = field(default_factory=time.monotonic)
+    tables_by_id: dict[str, TableRecord] = field(default_factory=dict)
 
 
 # ---------------------------------------------------------------------------
@@ -809,6 +827,56 @@ async def _fetch_http(
         return url, status, ctype, charset, body, used_login, session_cookie
 
 
+_INLINE_TAGS = frozenset(
+    {
+        "a", "abbr", "b", "bdi", "bdo", "br", "cite", "code", "data", "del",
+        "dfn", "em", "i", "ins", "kbd", "label", "mark", "q", "s", "samp",
+        "small", "span", "strong", "sub", "sup", "time", "u", "var", "wbr",
+    }
+)
+_BLOCK_DESCENDANTS = (
+    "h1", "h2", "h3", "h4", "h5", "h6", "table", "figure", "p", "ul", "ol",
+    "blockquote", "pre", "dl", "article", "section", "div",
+)
+_SKIP_WALK_TAGS = frozenset({"button", "input", "select", "textarea", "option", "svg", "canvas"})
+
+
+def _visible_text_len(node: Tag) -> int:
+    return sum(
+        len(str(s).strip())
+        for s in node.find_all(string=True)
+        if not isinstance(s, Comment)
+        and getattr(s.parent, "name", None) not in {"script", "style", "noscript", "template"}
+    )
+
+
+def _has_semantic_sibling_outside(body: Tag, article: Tag) -> bool:
+    """Return True if body contains meaningful semantic content (section/table/headings) outside article."""
+    for tag in body.find_all(["section", "table", "h2", "h3"]):
+        if tag is article or article in tag.parents or tag in article.parents:
+            continue
+        if _visible_text_len(tag) >= 20:
+            return True
+    return False
+
+
+def _select_content_root(soup: BeautifulSoup) -> Tag:
+    """Select the primary content root without discarding multi-article or semantic sibling sections."""
+    main_el = soup.find("main") or soup.find(attrs={"role": "main"})
+    if main_el is not None:
+        return main_el
+    body = soup.body or soup
+    articles = soup.find_all("article")
+    if len(articles) == 1:
+        art = articles[0]
+        if not _has_semantic_sibling_outside(body, art):
+            art_len = _visible_text_len(art)
+            body_len = _visible_text_len(body)
+            if body_len == 0 or art_len >= 0.65 * body_len:
+                return art
+    return body
+
+
 def _needs_browser_render(
     html: str,
     *,
@@ -840,7 +908,7 @@ def _needs_browser_render(
     if re.search(r"enable\s+javascript|javascript\s+is\s+required", noscript_text, re.I):
         return True
 
-    body = doc.find("main") or doc.find("article") or doc.body or doc
+    body = _select_content_root(doc)
     # Compute visible text without mutating the caller's soup tree.
     visible_parts = [
         str(node)
@@ -1858,10 +1926,18 @@ def _strip_hidden_and_chrome(soup: BeautifulSoup) -> bool:
 
 
 def _cell_text(cell: Tag) -> str:
-    """Extract cell text while keeping superscript footnote markers separated from numbers."""
+    """Extract cell text while keeping superscript markers separated and skipping consumed nested tables."""
     for br in cell.find_all("br"):
         br.replace_with(" ")
-    return clean_text(cell.get_text(" ", strip=True))
+    if cell.find("table", attrs={"data-ts-consumed": "1"}) is None:
+        return clean_text(cell.get_text(" ", strip=True))
+    parts = [
+        str(s)
+        for s in cell.find_all(string=True)
+        if not isinstance(s, Comment)
+        and s.find_parent("table", attrs={"data-ts-consumed": "1"}) is None
+    ]
+    return clean_text(" ".join(parts))
 
 
 def _row_is_category_subheader(raw_cells: list[str], tr: Tag) -> bool:
@@ -2521,7 +2597,7 @@ def extract_document_from_html(
         doc_warnings.append(make_warning("injection", "Quarantined directive text in page title."))
 
     doc_date = _extract_page_date(raw_soup, ld_date)
-    root = raw_soup.find("main") or raw_soup.find("article") or raw_soup.find(attrs={"role": "main"}) or raw_soup.body or raw_soup
+    root = _select_content_root(raw_soup)
 
     opening_text = clean_text(root.get_text(" ", strip=True))[:600]
     is_outdated = bool(_OUTDATED_NOTICE.search(f"{page_title} {opening_text}"))
@@ -2532,6 +2608,7 @@ def extract_document_from_html(
 
     slices: list[SliceData] = []
     used_ids: set[str] = set()
+    tables_by_id: dict[str, TableRecord] = {}
     seen_prose_sigs: set[str] = set()
     heading_stack: list[tuple[int, str]] = []
     pending_lines: list[str] = []
@@ -2636,9 +2713,31 @@ def extract_document_from_html(
         nonlocal pending_unit_hint
         if table.get("data-ts-consumed"):
             return
-        # Skip layout tables containing nested tables unless they hold substantive cells.
-        if table.find("table") is not None:
-            return
+        children = []
+        nested_tables = table.find_all("table")
+        if nested_tables:
+            outer_rows = [tr for tr in table.find_all("tr") if tr.find_parent("table") is table]
+            outer_max_cols = max(
+                (len(tr.find_all(["th", "td"], recursive=False)) for tr in outer_rows),
+                default=0,
+            )
+            if len(outer_rows) < 2 or outer_max_cols < 2:
+                _walk(table)
+                return
+            for nt in nested_tables:
+                if nt.find_parent("table") is not table or nt.get("data-ts-consumed"):
+                    continue
+                nt_rows = [tr for tr in nt.find_all("tr") if tr.find_parent("table") is nt]
+                nt_cols = max((len(tr.find_all(["th", "td"], recursive=False)) for tr in nt_rows), default=0)
+                if len(nt_rows) >= 2 and nt_cols >= 2:
+                    # A preceding unit paragraph belongs to the containing table.
+                    outer_unit, pending_unit_hint = pending_unit_hint, ""
+                    child = _process_table(nt)
+                    pending_unit_hint = outer_unit
+                    nt.attrs["data-ts-consumed"] = "1"
+                    containing_row = nt.find_parent("tr")
+                    if child and containing_row and containing_row.find_parent("table") is table:
+                        children.append((child, containing_row))
         raw_grid, thead_count, row_spans_meta, row_all_th, tfoot_notes, row_is_subhdr = _table_to_grid(table)
         headers, body_entries = _compact_financial_grid(
             raw_grid,
@@ -2738,8 +2837,9 @@ def extract_document_from_html(
 
         anchor = table.get("id") or ""
         fp = " ".join(safe_headers) + " " + (" ".join(safe_entries[0][0]) if safe_entries else "")
+        first_order = len(slices)
+        base_table_id = ""
         for idx, (rchunk, leading_sub) in enumerate(row_chunks, start=1):
-            is_last = idx == len(row_chunks)
             chunk_prefix = list(prefix_lines)
             if leading_sub:
                 chunk_prefix.append(f"**{leading_sub} (continued)**")
@@ -2747,7 +2847,7 @@ def extract_document_from_html(
                 safe_headers,
                 rchunk,
                 prefix_lines=chunk_prefix,
-                footnotes=safe_footnotes if is_last else [],
+                footnotes=safe_footnotes,
             )
             if len(row_chunks) > 1:
                 stitle = f"{table_title} (rows part {idx}/{len(row_chunks)})"
@@ -2756,6 +2856,8 @@ def extract_document_from_html(
                 stitle = table_title
                 suffix = ""
             sid = _assign_stable_id(anchor or table_title, "table", fp, used_ids, part_suffix=suffix)
+            if idx == 1:
+                base_table_id = sid[:-len(suffix)] if suffix else sid
             slices.append(
                 SliceData(
                     slice_id=sid,
@@ -2768,18 +2870,88 @@ def extract_document_from_html(
                     order=len(slices),
                 )
             )
+        if base_table_id and safe_entries:
+            tables_by_id[base_table_id] = TableRecord(
+                base_id=base_table_id,
+                title=table_title,
+                headers=safe_headers,
+                entries=safe_entries,
+                prefix_lines=prefix_lines,
+                footnotes=safe_footnotes,
+                warnings=dedupe_warnings(t_warnings),
+                order=first_order,
+                is_split=len(row_chunks) > 1,
+            )
+            # Only link an unambiguous row after spacer removal and sanitization.
+            for child, containing_row in children:
+                cell = containing_row.find(["th", "td"], recursive=False)
+                label = _cell_text(cell) if cell else ""
+                matches = [i for i, (row, sub) in enumerate(safe_entries, 1)
+                           if not sub and label and row[0] == label]
+                if len(matches) == 1:
+                    child.parent_id = base_table_id
+                    child.parent_row = matches[0]
+            return tables_by_id[base_table_id]
 
     def _walk(node: Tag):
         nonlocal pending_unit_hint, pending_user_content, pending_anchor_id
         nonlocal pending_quarantined, pending_quoted
 
+        inline_buf: list[str] = []
+
+        def _flush_inline():
+            nonlocal pending_unit_hint, pending_user_content, pending_quarantined, pending_quoted
+            if not inline_buf:
+                return
+            raw_inline = clean_text("".join(inline_buf))
+            inline_buf.clear()
+            if not raw_inline:
+                return
+            in_user = _node_is_user_content(node)
+            txt, qc, qtc = sanitize_block(
+                raw_inline,
+                in_quote_tag=False,
+                in_user_content=in_user,
+                context_text=_heading_path_str(heading_stack),
+            )
+            pending_quarantined += qc
+            pending_quoted += qtc
+            if qc and not txt:
+                doc_warnings.append(
+                    make_warning("injection", f"Quarantined {qc} suspected prompt-injection directive(s) as untrusted data.")
+                )
+            if txt:
+                if in_user:
+                    pending_user_content = True
+                if _UNIT_LINE.search(txt) and len(txt) <= 120:
+                    pending_unit_hint = txt
+                else:
+                    pending_lines.append(txt)
+
         for child in node.children:
             if isinstance(child, NavigableString):
+                if isinstance(child, Comment):
+                    continue
+                text_seg = str(child)
+                if text_seg.strip() or (inline_buf and text_seg):
+                    inline_buf.append(text_seg)
                 continue
             if not isinstance(child, Tag) or child.get("data-ts-consumed"):
                 continue
 
             name = child.name.lower()
+            if name in _SKIP_WALK_TAGS:
+                continue
+            if name in _INLINE_TAGS and child.find(_BLOCK_DESCENDANTS) is None:
+                if name == "br":
+                    inline_buf.append(" ")
+                else:
+                    literal = child.get_text(" ", strip=False)
+                    if literal:
+                        inline_buf.append(literal)
+                continue
+
+            _flush_inline()
 
             # Headings start a new section boundary.
             if name in {"h1", "h2", "h3", "h4", "h5", "h6"}:
@@ -2971,6 +3143,8 @@ def extract_document_from_html(
             # Fallback recursion for semantic wrappers (header, span-wrapped blocks, etc.)
             _walk(child)
 
+        _flush_inline()
+
     _walk(root)
     _flush_section(include_unit_hint=True)
 
@@ -3109,6 +3283,7 @@ def extract_document_from_html(
         is_login_wall=is_login,
         is_outdated=is_outdated,
         raw_html_chars=len(html),
+        tables_by_id=tables_by_id,
     )
 
 
@@ -3217,11 +3392,226 @@ def extract_document_from_pdf(data: bytes, url: str) -> ParsedDocument:
 
 _TERM = re.compile(r"\d+(?:\.\d+)+|[^\W_]+")
 _YEAR = re.compile(r"(?:19|20)\d{2}")
+_ROW_SLICE_ID = re.compile(r"^(.+)--r(\d+(?:-\d+)*)$")
+MAX_FOCUSED_TABLE_ROWS = MAX_TABLE_ROWS_PER_SLICE
+MAX_FOCUSED_TABLE_TOKENS = 900
+
+# Small, domain-general accounting/technical abbreviation expansions (never benchmark-specific).
+_GENERAL_ABBREV_EXPANSIONS: dict[str, tuple[str, ...]] = {
+    "ppe": ("property", "plant", "equipment"),
+    "capex": ("capital", "expenditure"),
+    "opex": ("operating", "expense"),
+    "cogs": ("cost", "sales"),
+    "eps": ("earnings", "share"),
+    "yoy": ("year",),
+}
+
+
+def _norm_token(tok: str) -> str:
+    """Light deterministic singularization for len>=5 English nouns without mangling codes/acronyms."""
+    if len(tok) >= 5 and tok.isalpha():
+        if tok.endswith("ies"):
+            return tok[:-3] + "y"
+        if tok.endswith("s") and not tok.endswith(("ss", "us", "is")):
+            return tok[:-1]
+    return tok
 
 
 def _terms(text: str) -> list[str]:
-    text = re.sub(r"\bfy\s*(?=\d{4}\b)", "", text.casefold())
-    return [t for t in _TERM.findall(text) if t not in _STOPWORDS]
+    lowered = re.sub(r"\bfy\s*(?=\d{4}\b)", "", text.casefold())
+    lowered = re.sub(r"\bpp&e\b", "ppe", lowered)
+    out: list[str] = []
+    for raw in _TERM.findall(lowered):
+        if raw in _STOPWORDS:
+            continue
+        norm = _norm_token(raw)
+        out.append(norm)
+        if norm in _GENERAL_ABBREV_EXPANSIONS:
+            out.extend(_GENERAL_ABBREV_EXPANSIONS[norm])
+    return out
+
+
+def _build_table_row_slice(tbl: TableRecord, row_indices: list[int], *, slice_id: str) -> SliceData:
+    """Deterministically materialize exact selected table rows with headers, subheaders, units, and footnotes."""
+    wanted = set(row_indices)
+    selected: list[tuple[list[str], bool]] = []
+    active_sub: tuple[list[str], bool] | None = None
+    emitted_sub: tuple[list[str], bool] | None = None
+    for idx, entry in enumerate(tbl.entries, start=1):
+        row, is_sub = entry
+        if is_sub:
+            active_sub = entry
+            continue
+        if idx in wanted:
+            if active_sub is not None and active_sub is not emitted_sub:
+                selected.append(active_sub)
+                emitted_sub = active_sub
+            selected.append(entry)
+    md = _format_table_markdown(
+        tbl.headers,
+        selected,
+        prefix_lines=list(tbl.prefix_lines),
+        footnotes=list(tbl.footnotes),
+    )
+    title = f"{tbl.title} (matched rows)"[:MAX_TITLE_LEN]
+    return SliceData(
+        slice_id=slice_id,
+        kind="table",
+        title=title,
+        content=md,
+        tokens=estimate_tokens(md),
+        warnings=list(tbl.warnings),
+        search_blob=f"{title} {md}".lower(),
+        order=tbl.order,
+    )
+
+
+def _resolve_single_table(doc: ParsedDocument, slice_id: str) -> SliceData | None:
+    m = _ROW_SLICE_ID.match(slice_id)
+    if not m:
+        return None
+    tbl = doc.tables_by_id.get(m.group(1))
+    if tbl is None:
+        return None
+    indices = [int(part) for part in m.group(2).split("-")]
+    if not (1 <= len(indices) <= MAX_FOCUSED_TABLE_ROWS):
+        return None
+    if indices != sorted(set(indices)):
+        return None
+    if any(i < 1 or i > len(tbl.entries) or tbl.entries[i - 1][1] for i in indices):
+        return None
+    return _build_table_row_slice(tbl, indices, slice_id=slice_id)
+
+
+def _resolve_row_slice(doc: ParsedDocument, slice_id: str) -> SliceData | None:
+    """Rebuild a row selection, including its containing row, after a cold open."""
+    parent_id, separator, child_id = slice_id.partition("+")
+    parent = _resolve_single_table(doc, parent_id)
+    if not separator or parent is None:
+        return parent
+    child = _resolve_single_table(doc, child_id)
+    if child is None:
+        return None
+    table = doc.tables_by_id[child_id.split("--r", 1)[0]]
+    if not table.parent_id or parent_id != f"{table.parent_id}--r{table.parent_row}":
+        return None
+    label = doc.tables_by_id[table.parent_id].entries[table.parent_row - 1][0][0]
+    content = f"{parent.content}\n\nNested table for {label}\n{child.content}"
+    return SliceData(slice_id, "table", f"{label} / {table.title}", content,
+                     estimate_tokens(content), dedupe_warnings(parent.warnings + child.warnings),
+                     content.lower(), parent.order)
+
+
+def _focused_table_slices(doc: ParsedDocument, query: str) -> list[SliceData]:
+    """Build deterministic multi-row table slices enforced against final rendered token budget.
+
+    Never silently drops matched rows: if matched rows exceed MAX_FOCUSED_TABLE_TOKENS or
+    MAX_FOCUSED_TABLE_ROWS, partitions them into explicit complete additional slices.
+    """
+    query_words = _terms(query)
+    if not query_words or not doc.tables_by_id:
+        return []
+    terms = set(query_words)
+    non_year = {t for t in terms if not _YEAR.fullmatch(t)}
+    if not non_year:
+        return []
+    query_text = " " + " ".join(query_words) + " "
+    focused: list[SliceData] = []
+    for tbl in doc.tables_by_id.values():
+        data_row_count = sum(1 for _, is_sub in tbl.entries if not is_sub)
+        parent_prefix = ""
+        if tbl.parent_id:
+            parent = doc.tables_by_id[tbl.parent_id]
+            parent_label = parent.entries[tbl.parent_row - 1][0][0]
+            if set(_terms(parent_label)) & non_year:
+                parent_prefix = f"{parent.base_id}--r{tbl.parent_row}+"
+        small = not tbl.is_split and data_row_count <= 15
+        if small and not parent_prefix:
+            continue
+        shared = set(_terms(tbl.title + " " + " ".join(tbl.headers)))
+        scored: list[tuple[float, set[str], int]] = []
+        for idx, (row, is_sub) in enumerate(tbl.entries, start=1):
+            if is_sub:
+                continue
+            first_terms = set(_terms(row[0])) if row else set()
+            row_terms = set(_terms(" ".join(row)))
+            label_hits = first_terms & non_year
+            unique_hits = (row_terms - shared) & non_year
+            if not label_hits and not unique_hits:
+                continue
+            row_hits = label_hits | unique_hits
+            phrase_bonus = 3.0 if (label_hits and " " + " ".join(_terms(row[0])) + " " in query_text) else 0.0
+            row_score = 2.0 * len(label_hits) + len(unique_hits) + phrase_bonus
+            scored.append((row_score, row_hits, idx))
+        if not scored:
+            continue
+        if parent_prefix:
+            # Header/year overlap alone cannot connect a different nested breakdown.
+            child_terms = set().union(*(hits for _, hits, _ in scored))
+            if not child_terms - set(_terms(parent_label)) - shared:
+                parent_prefix = ""
+        if not parent_prefix and (small or (not tbl.is_split and len(scored) < 2)):
+            continue
+        # A lone shared word (e.g. "operating") is weak when a more specific
+        # label already covers it. Keep all peers when the query itself is broad.
+        specific = set().union(*(hits for score, hits, _ in scored if score > 3))
+        remaining = [row for row in scored if row[0] > 3 or row[1] - specific]
+        ordered_indices = []
+        covered = set()
+        while remaining:
+            best = max(remaining, key=lambda row: (len(row[1] - covered), row[0], -row[2]))
+            if not best[1] - covered:
+                ordered_indices.extend(row[2] for row in remaining)
+                break
+            ordered_indices.append(best[2])
+            covered.update(best[1])
+            remaining.remove(best)
+
+        def materialize(indices, prefix):
+            suffix = "-".join(map(str, sorted(indices)))
+            sid = f"{prefix}{tbl.base_id}--r{suffix}"
+            if len(sid) > MAX_SLICE_ID_LEN or len(indices) > MAX_FOCUSED_TABLE_ROWS:
+                return None
+            item = _resolve_row_slice(doc, sid)
+            if item and item.tokens <= MAX_FOCUSED_TABLE_TOKENS:
+                return item
+            return None
+
+        # Measure all headers, notes, units and provenance before committing a row.
+        def partition(prefix):
+            batches = []
+            indices = []
+            current = None
+            for idx in ordered_indices:
+                trial = materialize(indices + [idx], prefix)
+                if trial is None and current is not None:
+                    batches.append(current)
+                    indices = []
+                    trial = materialize([idx], prefix)
+                if trial is None:
+                    return []
+                indices.append(idx)
+                current = trial
+            if current:
+                batches.append(current)
+            return batches
+
+        batches = partition(parent_prefix)
+        if not batches and parent_prefix:
+            # The parent and first child may each fit alone but not together.
+            outer = _resolve_single_table(doc, parent_prefix[:-1])
+            separate = partition("")
+            if separate and outer and outer.tokens <= MAX_FOCUSED_TABLE_TOKENS:
+                batches = [outer, *separate]
+        for number, item in enumerate(batches, 1):
+            item.batch = number
+            item.batch_group = tbl.base_id
+            if len(batches) > 1:
+                marker = "Continued" if number > 1 else "Matched rows"
+                subject = f"{parent_label} / {tbl.title}" if parent_prefix else tbl.title
+                item.title = f"{marker} {number}/{len(batches)} - {subject}"
+            focused.append(item)
+    return focused
 
 
 @dataclass
@@ -3231,6 +3621,8 @@ class _Evidence:
     focus: set[str]
     label: str
     score: float = 0.0
+    matched_rows: int = 0
+    row_anchors: set[str] = field(default_factory=set)
 
 
 def _evidence(slices: list[SliceData], query: str) -> list[_Evidence]:
@@ -3243,23 +3635,38 @@ def _evidence(slices: list[SliceData], query: str) -> list[_Evidence]:
     entities = {tuple(_terms(p)) for p in phrases if _terms(p)}
     rows = []
     frequency = Counter()
+    non_year = {t for t in terms if not _YEAR.fullmatch(t)}
     for sl in slices:
         hits = set(_terms(sl.title)) & terms
         focus = set()
         label = ""
         best = 0
+        matched_rows = 0
+        row_anchors: set[str] = set()
+        header_seen = False
+        shared_terms: set[str] = set(_terms(sl.title))
         for line in sl.content.splitlines():
             if not line or line.startswith(("##", "[quarantined", "[Provenance:")):
                 continue
+            is_sep = sl.kind == "table" and set(line.replace("|", "").replace("-", "").strip()) == set()
+            if is_sep:
+                header_seen = True
+                continue
+            if sl.kind == "table" and not header_seen and " | " in line:
+                shared_terms.update(_terms(line))
             matched = set(_terms(line)) & terms
             hits.update(matched)
             if not matched:
                 continue
-            # Score each row against the header but prefer the actual row
-            # label over an isolated match on a column date.
             row = sl.kind == "table" and " | " in line
+            is_data_row = row and header_seen
             first = line.split(" | ", 1)[0] if row else line
             anchors = set(_terms(first)) & terms if row else matched
+            if is_data_row:
+                unique_row_anchors = ((set(_terms(line)) - shared_terms) | (anchors - shared_terms)) & non_year
+                if unique_row_anchors and (unique_row_anchors - row_anchors or (anchors & non_year)):
+                    matched_rows += 1
+                    row_anchors.update(unique_row_anchors)
             weight = len(matched) + len(anchors) + bool(re.search(r"\d", line))
             if row and anchors and " " + " ".join(_terms(first)) + " " in query_text:
                 weight += 2
@@ -3271,7 +3678,7 @@ def _evidence(slices: list[SliceData], query: str) -> list[_Evidence]:
                         and ("(part " in sl.title or sl.title.casefold() in _GENERIC_HEADINGS)
                         and not _has_injection(line)):
                     label = line
-        rows.append(_Evidence(sl, hits, focus, label))
+        rows.append(_Evidence(sl, hits, focus, label, matched_rows=matched_rows, row_anchors=row_anchors))
         frequency.update(hits)
 
     if not rows or not terms:
@@ -3290,18 +3697,54 @@ def _evidence(slices: list[SliceData], query: str) -> list[_Evidence]:
         if entities:
             text = " " + " ".join(_terms(sl.title + " " + sl.content)) + " "
             score += sum(1.5 for entity in entities if " " + " ".join(entity) + " " in text)
-        if sl.kind == "table" and _TABLE_QUERY_CUE.search(query):
-            score += 1.2
+        if sl.kind == "table":
+            if _TABLE_QUERY_CUE.search(query):
+                score += 1.2
+            if evidence.matched_rows >= 2:
+                score += 1.4 * min(4, evidence.matched_rows - 1)
+            if evidence.row_anchors and non_year:
+                score += 2.0 * (len(evidence.row_anchors) / len(non_year))
         if sl.kind == "chart" and _CHART_QUERY_CUE.search(query):
             score += 2
         if "[Provenance: user-submitted content]" in sl.content:
             score *= 0.7
         evidence.score = score
-    return sorted(rows, key=lambda e: (-e.score, e.item.order))
+    return sorted(rows, key=lambda e: (-round(e.score, 6), e.item.order, e.item.tokens))
 
 
 def _rank_slices(slices: list[SliceData], query: str) -> list[SliceData]:
     return [entry.item for entry in _evidence(slices, query)]
+
+
+def _prefer_focused(ranked: list[_Evidence], doc: ParsedDocument) -> list[_Evidence]:
+    """Offer each matched set in batch order, omitting redundant full-table opens."""
+    groups = {}
+    covered = {}
+    for entry in ranked:
+        if not entry.item.batch_group:
+            continue
+        groups.setdefault(entry.item.batch_group, []).append(entry)
+        for part in entry.item.slice_id.split("+"):
+            table_id = part.split("--r", 1)[0]
+            covered.setdefault(table_id, set()).update(entry.hits)
+    if not groups:
+        return ranked
+
+    # A plain slice can still have evidence (e.g. a separate row or note)
+    # that was not included in the focused result.
+    result = []
+    for entry in ranked:
+        sid = entry.item.slice_id
+        if entry.item.batch_group:
+            batch = groups.pop(entry.item.batch_group, [])
+            result.extend(sorted(batch, key=lambda e: e.item.batch))
+            continue
+        if entry.item.kind == "table":
+            table_id = sid if sid in doc.tables_by_id else re.sub(r"-part-\d+$", "", sid)
+            if table_id in covered and entry.hits <= covered[table_id]:
+                continue
+        result.append(entry)
+    return result
 
 
 def _select_evidence(ranked: list[_Evidence], query: str) -> list[_Evidence]:
@@ -3316,15 +3759,20 @@ def _select_evidence(ranked: list[_Evidence], query: str) -> list[_Evidence]:
     focused = set()
     alternatives = []
     seen = set()
+    focused_bases = set()
     for entry in ranked:
         key = entry.item.content.strip()
         if key in seen:
             continue
         seen.add(key)
-        if not chosen or entry.hits - covered or entry.focus - focused:
+        base = entry.item.batch_group
+        is_focused_cont = base in focused_bases
+        if not chosen or is_focused_cont or entry.hits - covered or entry.focus - focused:
             chosen.append(entry)
             covered.update(entry.hits)
             focused.update(entry.focus)
+            if base:
+                focused_bases.add(base)
         else:
             alternatives.append(entry)
     budget = 180 + 55 * len(covered)
@@ -3343,7 +3791,7 @@ def _select_evidence(ranked: list[_Evidence], query: str) -> list[_Evidence]:
 
 def _outline_title(entry: _Evidence) -> str:
     title = entry.item.title
-    if entry.label and entry.label.casefold() not in title.casefold():
+    if entry.label and not title.startswith(("Continued ", "Matched rows ")) and entry.label.casefold() not in title.casefold():
         title = f"{entry.label[:64]} — {title}"
     return _sanitize_title(title)[0]
 
@@ -3665,8 +4113,8 @@ def _inspect_impl(request: dict, *, allow_private: bool = False, enable_browser:
     except Exception:
         return make_error("internal", "Page inspection failed.")
 
-    ranked = _evidence(doc.slices, query)
-    selected = _select_evidence(ranked, query)
+    ranked = _evidence(doc.slices + _focused_table_slices(doc, query), query)
+    selected = _select_evidence(_prefer_focused(ranked, doc), query)
     warnings = list(doc.warnings)
     if len(selected) > MAX_OUTLINE_SLICES:
         selected = selected[:MAX_OUTLINE_SLICES]
@@ -3724,6 +4172,8 @@ def _open_impl(request: dict, *, allow_private: bool = False, enable_browser: bo
         return make_error("internal", "Opening slice failed.")
 
     target = next((s for s in doc.slices if s.slice_id == slice_id), None)
+    if target is None:
+        target = _resolve_row_slice(doc, slice_id)
     if target is None:
         return make_error("not_found", "No such slice.")
 
