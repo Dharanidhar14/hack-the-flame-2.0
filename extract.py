@@ -3625,6 +3625,34 @@ class _Evidence:
     row_anchors: set[str] = field(default_factory=set)
 
 
+_CODE_QUERY = re.compile(
+    r"(?<![\w-])--[a-zA-Z][a-zA-Z0-9-]{1,48}(?![\w-])|"
+    r"(?<![\w.])[a-zA-Z_][a-zA-Z_0-9]*(?:\.[a-zA-Z_][a-zA-Z_0-9]*)+(?![\w.])|"
+    r"(?<!\w)[A-Za-z][A-Za-z0-9]*_[A-Za-z0-9_]+(?!\w)|"
+    r"(?<!\w)[A-Z][a-z0-9]+(?:[A-Z][a-z0-9]+)+(?!\w)"
+)
+
+
+def _specific_query_symbols(query: str) -> list[re.Pattern]:
+    """Only code-shaped, bounded identifiers; ordinary query prose is unchanged."""
+    symbols = []
+    seen = set()
+    for match in _CODE_QUERY.finditer(query):
+        value = match[0]
+        if len(value) > 96 or value.casefold() in seen:
+            continue
+        # URLs/domains are not code identifiers. Preserve digits and command
+        # prefixes exactly rather than treating them as interchangeable words.
+        if "." in value and value.rsplit(".", 1)[-1].casefold() in {"com", "org", "net", "gov", "edu", "io", "dev", "ai", "uk"}:
+            continue
+        seen.add(value.casefold())
+        pattern = r"(?<![\w.-])" + r"\s*\.\s*".join(re.escape(part) for part in value.split(".")) + r"(?![\w.-])"
+        symbols.append(re.compile(pattern, re.I))
+        if len(symbols) >= 6:
+            break
+    return symbols
+
+
 def _evidence(slices: list[SliceData], query: str) -> list[_Evidence]:
     """Score distinct terms with document-local IDF and BM25 length normalization."""
     query_words = _terms(query)
@@ -3635,6 +3663,10 @@ def _evidence(slices: list[SliceData], query: str) -> list[_Evidence]:
     entities = {tuple(_terms(p)) for p in phrases if _terms(p)}
     rows = []
     frequency = Counter()
+    code_symbols = _specific_query_symbols(query)
+    symbol_hits = {}
+    symbol_cooccurrence = set()
+    symbol_frequency = Counter()
     non_year = {t for t in terms if not _YEAR.fullmatch(t)}
     for sl in slices:
         hits = set(_terms(sl.title)) & terms
@@ -3679,6 +3711,15 @@ def _evidence(slices: list[SliceData], query: str) -> list[_Evidence]:
                         and not _has_injection(line)):
                     label = line
         rows.append(_Evidence(sl, hits, focus, label, matched_rows=matched_rows, row_anchors=row_anchors))
+        if code_symbols:
+            body = "\n".join(line for line in sl.content.splitlines()
+                             if not line.startswith(("##", "[quarantined", "[Provenance:")))
+            found = {i for i, pattern in enumerate(code_symbols) if pattern.search(body)}
+            symbol_hits[id(sl)] = found
+            if len(found) > 1 and any(sum(bool(code_symbols[i].search(line)) for i in found) >= 2
+                                      for line in body.splitlines()):
+                symbol_cooccurrence.add(id(sl))
+            symbol_frequency.update(found)
         frequency.update(hits)
 
     if not rows or not terms:
@@ -3697,6 +3738,12 @@ def _evidence(slices: list[SliceData], query: str) -> list[_Evidence]:
         if entities:
             text = " " + " ".join(_terms(sl.title + " " + sl.content)) + " "
             score += sum(1.5 for entity in entities if " " + " ".join(entity) + " " in text)
+        if code_symbols and symbol_hits.get(id(sl)):
+            # Bound rare exact-symbol bonus so incidental prose and one repeated
+            # symbol cannot drown out independent requested facts.
+            score += min(7.5, 1.5 * (id(sl) in symbol_cooccurrence) + sum(4.0 * math.log1p((n - symbol_frequency[i] + 0.5) /
+                                                  (symbol_frequency[i] + 0.5)) /
+                                  math.log1p(n + 1) for i in symbol_hits[id(sl)]))
         if sl.kind == "table":
             if _TABLE_QUERY_CUE.search(query):
                 score += 1.2
