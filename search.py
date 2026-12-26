@@ -2,6 +2,7 @@
 
 import asyncio
 import html as html_mod
+import inspect
 import io
 import ipaddress
 import json
@@ -22,6 +23,7 @@ from urllib.parse import quote, unquote, urljoin
 import aiohttp
 import diagnostics
 import official
+import tavily
 from extract import _has_injection
 from bs4 import BeautifulSoup
 from dateutil.parser import parse
@@ -283,6 +285,8 @@ def _error_for_reason(reason: str) -> SearchError:
         "overloaded": "Public search capacity is temporarily exhausted.",
         "transport_error": "Public search providers encountered a transport failure.",
     }
+    if reason == "quota_exceeded":
+        return SearchError("blocked", "Public search provider quota reached.", reason="quota_exceeded")
     return SearchError("blocked", messages.get(reason, "Public search providers returned no usable response."), reason=reason)
 
 
@@ -959,7 +963,19 @@ def _is_weak_discovery(query: str, leads: list[Candidate]) -> bool:
     return best_overlap < min(2, len(terms))
 
 
-def _record_diag(report: _ProviderReport, reason: str, *, partial: bool, fallback_used: bool) -> None:
+def _record_diag(
+    report: _ProviderReport,
+    reason: str,
+    *,
+    partial: bool,
+    fallback_used: bool,
+    official_hits: int = 0,
+    official_sources: int = 0,
+    tavily_attempted: int = 0,
+    tavily_credits: int = 0,
+    tavily_reason: str | None = None,
+    rrf_used: bool = False,
+) -> None:
     active, queued = _SEARCH_POOL.snapshot()
     diagnostics.search_outcome(
         reason=reason,
@@ -971,11 +987,60 @@ def _record_diag(report: _ProviderReport, reason: str, *, partial: bool, fallbac
         fallback_used=fallback_used,
         active_workers=active,
         queued_workers=queued,
+        official_hits=official_hits,
+        official_sources=official_sources,
+        tavily_attempted=tavily_attempted,
+        tavily_credits=tavily_credits,
+        tavily_reason=tavily_reason,
+        rrf_used=rrf_used,
     )
 
 
+RRF_K = 60
+RRF_WEIGHTS = {
+    "official": 2.0,
+    "tavily": 1.3,
+    "ddgs": 1.0,
+    "decomposition": 0.85,
+}
+
+
+def rrf_fuse(weighted_pools: list[tuple[float, list[Candidate]]], *, k: int = RRF_K) -> list[Candidate]:
+    """Fuse independent candidate rankings via weighted reciprocal rank fusion, preserving richest metadata."""
+    scores: dict[URL, float] = {}
+    order: dict[URL, int] = {}
+    best_item: dict[URL, Candidate] = {}
+    seq = 0
+    for weight, pool in weighted_pools:
+        seen_in_pool: set[URL] = set()
+        rank_idx = 0
+        for lead in pool:
+            if not lead:
+                continue
+            key = source_key(URL(lead.url))
+            if key in seen_in_pool:
+                continue
+            seen_in_pool.add(key)
+            rank_idx += 1
+            scores[key] = scores.get(key, 0.0) + (weight / (k + rank_idx))
+            existing = best_item.get(key)
+            if existing is None:
+                best_item[key] = lead
+                order[key] = seq
+                seq += 1
+            else:
+                if existing.published is None and lead.published is not None:
+                    existing.published = lead.published
+                if len(lead.summary) > len(existing.summary):
+                    existing.summary = lead.summary
+                if (not existing.title or existing.title == URL(existing.url).host) and lead.title:
+                    existing.title = lead.title
+    keys = sorted(best_item.keys(), key=lambda key: (-scores[key], order[key]))
+    return [best_item[key] for key in keys]
+
+
 def _pick_error_reason(errors: list[str]) -> str:
-    for r in ("timeout", "rate_limited", "overloaded", "access_denied", "transport_error"):
+    for r in ("timeout", "rate_limited", "quota_exceeded", "overloaded", "access_denied", "transport_error"):
         if r in errors:
             return r
     return errors[0] if errors else "blocked"
@@ -1017,46 +1082,181 @@ async def _run_query_batch(
     return pools, errors, saw_empty
 
 
-async def discover_public(query: str, hint: str, *, deadline: float | None = None) -> list[Candidate]:
+async def discover_public(
+    query: str,
+    hint: str,
+    *,
+    deadline: float | None = None,
+    session: aiohttp.ClientSession | None = None,
+    official_leads: list[Candidate] | None = None,
+    official_sources: int = 0,
+) -> list[Candidate]:
     now = time.monotonic()
     disc_deadline = now + DISCOVERY_BUDGET_SECONDS if deadline is None else min(deadline, now + DISCOVERY_BUDGET_SECONDS)
-    queries = [query]
-    hint = hint or expansion(query)
-    if hint and not words(hint) <= words(query):
-        queries.insert(0, f"{query} {hint}")
+    weighted_pools: list[tuple[float, list[Candidate]]] = []
+    if official_leads:
+        weighted_pools.append((RRF_WEIGHTS["official"], list(official_leads)))
 
-    seen_queries = {" ".join(q.casefold().split()) for q in queries}
     report = _ProviderReport()
-    initial_deadline = min(disc_deadline, now + INITIAL_SEARCH_TIMEOUT_SECONDS)
-
-    # Run inside the dedicated bounded executor so stalled DDGS threads cannot starve /inspect or /open.
-    pools, errors, saw_empty = await _run_query_batch(queries, initial_deadline, report)
-    leads = _merge_candidates(pools)
+    errors: list[str] = []
+    saw_empty = False
     fallback_used = False
+    tavily_attempted = 0
+    tavily_credits = 0
+    tavily_reason: str | None = None
 
-    # At most one compact relaxed fallback when initial discovery is weak and sufficient time remains.
-    remaining = disc_deadline - time.monotonic()
-    all_cooled_down = report.attempted == 0 and report.cooldown_skips > 0 and not saw_empty and not leads
-    if _is_weak_discovery(query, leads) and remaining >= MIN_FALLBACK_SECONDS and not all_cooled_down:
-        if "overloaded" not in errors and "rate_limited" not in errors:
+    # 1. Optional Tavily primary discovery (explicit opt-in + API key + credit guard + public-only).
+    tavily_leads: list[Candidate] = []
+    if session is not None and tavily.is_enabled():
+        tav_deadline = min(disc_deadline, time.monotonic() + 4.5)
+        tavily_attempted += 1
+        t_resp = await tavily.search(
+            session,
+            query,
+            deadline=tav_deadline,
+            user_agent=_search_user_agent(),
+            as_date_fn=as_date,
+        )
+        tavily_credits += t_resp.credits
+        tavily_reason = t_resp.reason
+        if t_resp.rows:
+            tavily_leads = candidates(t_resp.rows, "")
+            if tavily_leads:
+                weighted_pools.append((RRF_WEIGHTS["tavily"], tavily_leads))
+            else:
+                saw_empty = True
+        elif t_resp.reason == "empty":
+            saw_empty = True
+        elif t_resp.reason not in {"disabled", "privacy_skip"}:
+            errors.append(t_resp.reason)
+
+        # Bounded Apollo-style single alternative decomposition via Tavily only if initial results are weak.
+        remaining_tav = disc_deadline - time.monotonic()
+        if (
+            _is_weak_discovery(query, tavily_leads)
+            and remaining_tav >= MIN_FALLBACK_SECONDS
+            and t_resp.reason in {"ok", "empty"}
+            and tavily.credits_remaining() >= 1
+        ):
+            alt_q = relaxed_query(query, {" ".join(query.casefold().split())})
+            if not alt_q and hint and not words(hint) <= words(query):
+                alt_q = f"{query} {hint}"
+            if alt_q:
+                fallback_used = True
+                tavily_attempted += 1
+                t_resp2 = await tavily.search(
+                    session,
+                    alt_q,
+                    deadline=min(disc_deadline, time.monotonic() + 3.5),
+                    user_agent=_search_user_agent(),
+                    as_date_fn=as_date,
+                )
+                tavily_credits += t_resp2.credits
+                if t_resp2.rows:
+                    alt_leads = candidates(t_resp2.rows, "")
+                    if alt_leads:
+                        weighted_pools.append((RRF_WEIGHTS["decomposition"], alt_leads))
+                        tavily_leads = rrf_fuse(weighted_pools)
+
+    # Return early if Tavily produced strong candidates without stalling on DDGS.
+    if tavily_leads and not _is_weak_discovery(query, tavily_leads):
+        rrf_used = len(weighted_pools) > 1
+        fused = rrf_fuse(weighted_pools) if rrf_used else _merge_candidates([tavily_leads])
+        _record_diag(
+            report,
+            "ok",
+            partial=bool(errors),
+            fallback_used=fallback_used,
+            official_hits=len(official_leads or ()),
+            official_sources=official_sources,
+            tavily_attempted=tavily_attempted,
+            tavily_credits=tavily_credits,
+            tavily_reason=tavily_reason,
+            rrf_used=rrf_used,
+        )
+        return fused
+
+    # 2. Preserve DDGS fallback when Tavily is disabled, fails, or returns weak/empty candidates.
+    remaining_ddgs = disc_deadline - time.monotonic()
+    if remaining_ddgs >= 0.5:
+        queries = [query]
+        eff_hint = hint or expansion(query)
+        if eff_hint and not words(eff_hint) <= words(query):
+            queries.insert(0, f"{query} {eff_hint}")
+        seen_queries = {" ".join(q.casefold().split()) for q in queries}
+        initial_deadline = min(disc_deadline, time.monotonic() + INITIAL_SEARCH_TIMEOUT_SECONDS)
+
+        pools, ddgs_errors, ddgs_empty = await _run_query_batch(queries, initial_deadline, report)
+        for p in pools:
+            weighted_pools.append((RRF_WEIGHTS["ddgs"], p))
+        errors.extend(ddgs_errors)
+        saw_empty = saw_empty or ddgs_empty
+        leads_so_far = rrf_fuse(weighted_pools) if len(weighted_pools) > 1 else _merge_candidates(pools)
+
+        # At most one compact relaxed fallback when initial discovery is weak and sufficient time remains.
+        remaining = disc_deadline - time.monotonic()
+        all_cooled_down = report.attempted == 0 and report.cooldown_skips > 0 and not ddgs_empty and not pools
+        if (
+            not fallback_used
+            and _is_weak_discovery(query, leads_so_far)
+            and remaining >= MIN_FALLBACK_SECONDS
+            and not all_cooled_down
+            and "overloaded" not in ddgs_errors
+            and "rate_limited" not in ddgs_errors
+        ):
             alt = relaxed_query(query, seen_queries)
             if alt:
                 fallback_used = True
                 fb_pools, fb_errors, fb_empty = await _run_query_batch([alt], disc_deadline, report)
-                pools.extend(fb_pools)
+                for p in fb_pools:
+                    weighted_pools.append((RRF_WEIGHTS["decomposition"], p))
                 errors.extend(fb_errors)
                 saw_empty = saw_empty or fb_empty
-                leads = _merge_candidates(pools)
 
+    rrf_used = len(weighted_pools) > 1
+    leads = rrf_fuse(weighted_pools) if rrf_used else _merge_candidates([p for _, p in weighted_pools])
     partial = bool(errors or report.failed or report.cooldown_skips)
     if leads:
-        _record_diag(report, "ok", partial=partial, fallback_used=fallback_used)
+        _record_diag(
+            report,
+            "ok",
+            partial=partial,
+            fallback_used=fallback_used,
+            official_hits=len(official_leads or ()),
+            official_sources=official_sources,
+            tavily_attempted=tavily_attempted,
+            tavily_credits=tavily_credits,
+            tavily_reason=tavily_reason,
+            rrf_used=rrf_used,
+        )
         return leads
     if saw_empty and not errors and not report.failed:
-        _record_diag(report, "empty", partial=False, fallback_used=fallback_used)
+        _record_diag(
+            report,
+            "empty",
+            partial=False,
+            fallback_used=fallback_used,
+            official_hits=len(official_leads or ()),
+            official_sources=official_sources,
+            tavily_attempted=tavily_attempted,
+            tavily_credits=tavily_credits,
+            tavily_reason=tavily_reason,
+            rrf_used=False,
+        )
         return []
     reason = _pick_error_reason(errors or report.errors)
-    _record_diag(report, reason, partial=partial, fallback_used=fallback_used)
+    _record_diag(
+        report,
+        reason,
+        partial=partial,
+        fallback_used=fallback_used,
+        official_hits=len(official_leads or ()),
+        official_sources=official_sources,
+        tavily_attempted=tavily_attempted,
+        tavily_credits=tavily_credits,
+        tavily_reason=tavily_reason,
+        rrf_used=False,
+    )
     raise _error_for_reason(reason)
 
 
@@ -1182,12 +1382,16 @@ def priority(item: Candidate, topic: Topic, role: set[str], query: str = "") -> 
 
 
 def excerpt(passage: Passage, terms: set[str]) -> str:
-    """Bound the explanation without presenting partial table rows as complete."""
+    """Bound the explanation while preserving parent heading and compact table-column context."""
     text = passage.text
     if passage.columns is not None:
         table = " / ".join(filter(None, (passage.heading, passage.columns, text)))
-        if passage.columns and len(table) <= 228:
+        if passage.columns and len(table) <= 260:
             return "Table: " + table
+        if passage.heading and len(passage.heading) + len(text) + 12 <= 260:
+            return f"Table: {passage.heading} / {text}"
+        if text and len(text) + 8 <= 260:
+            return f"Table: {text}"
         return "Open the matching table for column labels and values."
     if len(text) > 228:
         # Prefer a contiguous window with several distinct terms over an
@@ -1409,6 +1613,7 @@ async def find(request: dict) -> dict:
     connector = aiohttp.TCPConnector(ssl=_ssl_context(), socket_factory=public_socket, limit=10)
     async with aiohttp.ClientSession(connector=connector, cookie_jar=aiohttp.DummyCookieJar()) as session:
         site = None
+        prefetched: dict[URL, Page | None] = {}
         if source:
             try:
                 address = search_address(source["search_url"], query)
@@ -1431,8 +1636,9 @@ async def find(request: dict) -> dict:
                 diagnostics.search_outcome(reason="transport_error")
                 raise SearchError("blocked", "Could not read the supplied search source.", reason="transport_error") from exc
         else:
-            leads = []
-            off_deadline = min(deadline - 5.0, time.monotonic() + 5.0)
+            off_leads: list[Candidate] = []
+            off_used: list[str] = []
+            off_deadline = min(deadline - 5.0, time.monotonic() + 4.5)
             if off_deadline > time.monotonic() + 0.5:
                 off_leads, off_used = await official.resolve(
                     session,
@@ -1442,23 +1648,80 @@ async def find(request: dict) -> dict:
                     as_date_fn=as_date,
                     candidate_cls=Candidate,
                 )
-                if off_leads:
-                    leads = _merge_candidates([off_leads])
-                    diagnostics.search_outcome(reason="ok", official_hits=len(leads), official_sources=len(off_used))
-            if not leads:
-                disc_deadline = min(deadline - 5.0, time.monotonic() + DISCOVERY_BUDGET_SECONDS)
+            # Verify official candidates first; do NOT stop early if they lack substantive evidence.
+            official_sufficient = False
+            if off_leads:
+                off_leads = _merge_candidates([off_leads])
+                off_fetch_deadline = max(time.monotonic() + 0.5, min(deadline - 4.0, time.monotonic() + 4.0))
+                off_pages = await asyncio.gather(*(
+                    fetch_page(session, lead, None, deadline=off_fetch_deadline)
+                    for lead in off_leads
+                ))
+                today = datetime.now(timezone.utc).date()
+                for lead, page in zip(off_leads, off_pages):
+                    prefetched[source_key(URL(lead.url))] = page
+                    ranked_item = rank(
+                        lead, page, topic, role, today, max_age,
+                        role_discovery=False, query=query,
+                    )
+                    if ranked_item and page is not None and not ranked_item[1]["why"].startswith(
+                        ("Title or URL match only.", "Listing only, page unverified.")
+                    ):
+                        official_sufficient = True
+                if official_sufficient:
+                    leads = off_leads
+                    diagnostics.search_outcome(
+                        reason="ok",
+                        official_hits=len(leads),
+                        official_sources=len(off_used),
+                    )
+            if not official_sufficient:
+                disc_deadline = min(deadline - 4.5, time.monotonic() + DISCOVERY_BUDGET_SECONDS)
                 if disc_deadline <= time.monotonic() + 0.5:
                     disc_deadline = max(time.monotonic() + 1.0, deadline - 1.5)
-                leads = await discover_public(query, hint, deadline=disc_deadline)
+                try:
+                    sig_params = inspect.signature(discover_public).parameters
+                    extra_kw: dict = {}
+                    if "session" in sig_params:
+                        extra_kw["session"] = session
+                    if "official_leads" in sig_params:
+                        extra_kw["official_leads"] = off_leads
+                    if "official_sources" in sig_params:
+                        extra_kw["official_sources"] = len(off_used)
+                    leads = await discover_public(
+                        query,
+                        hint,
+                        deadline=disc_deadline,
+                        **extra_kw,
+                    )
+                except SearchError:
+                    # Keep unverified official leads only if discovery failed and we still have canonical URLs.
+                    if off_leads:
+                        leads = off_leads
+                    else:
+                        raise
 
         leads.sort(key=lambda item: priority(item, topic, role, query), reverse=True)
         candidate_count = len(leads)
         leads = leads[:14]
         page_deadline = max(time.monotonic() + 0.5, deadline - 1.5)
-        pages = await asyncio.gather(*(
-            fetch_page(session, lead, account if URL(lead.url).origin() == site else None, deadline=page_deadline)
-            for lead in leads
-        ))
+        to_fetch = []
+        fetch_indices = []
+        pages: list[Page | None] = [None] * len(leads)
+        for idx, lead in enumerate(leads):
+            key = source_key(URL(lead.url))
+            if key in prefetched:
+                pages[idx] = prefetched[key]
+            else:
+                fetch_indices.append(idx)
+                to_fetch.append(lead)
+        if to_fetch:
+            fetched = await asyncio.gather(*(
+                fetch_page(session, lead, account if URL(lead.url).origin() == site else None, deadline=page_deadline)
+                for lead in to_fetch
+            ))
+            for idx, page in zip(fetch_indices, fetched):
+                pages[idx] = page
 
     diagnostics.retrieval(candidate_count, len(leads), sum(page is not None for page in pages))
     # Keep the event loop responsive to the server deadline on long documents.

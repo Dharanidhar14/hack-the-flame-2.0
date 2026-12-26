@@ -45,6 +45,9 @@ _ALLOWED_REASONS = frozenset({
     "transport_error",
     "access_denied",
     "rate_limited",
+    "quota_exceeded",
+    "privacy_skip",
+    "disabled",
     "overloaded",
     "blocked",
     "not_found",
@@ -73,12 +76,17 @@ def search_outcome(
     queued_workers: int = 0,
     official_hits: int = 0,
     official_sources: int = 0,
+    tavily_attempted: int = 0,
+    tavily_credits: int = 0,
+    tavily_reason: str | None = None,
+    rrf_used: bool = False,
 ):
     """Record strictly allowlisted search execution telemetry without raw queries or URLs."""
     metrics = _current.get()
     if metrics is None:
         return
     safe_reason = reason if reason in _ALLOWED_REASONS else "other"
+    safe_tavily = tavily_reason if (tavily_reason in _ALLOWED_REASONS) else None
     metrics.update(
         reason=safe_reason,
         providers_attempted=int(max(0, providers_attempted)),
@@ -91,6 +99,10 @@ def search_outcome(
         queued_workers=int(max(0, queued_workers)),
         official_hits=int(max(0, official_hits)),
         official_sources=int(max(0, official_sources)),
+        tavily_attempted=int(max(0, tavily_attempted)),
+        tavily_credits=int(max(0, tavily_credits)),
+        tavily_reason=safe_tavily,
+        rrf_used=bool(rrf_used),
     )
 
 
@@ -98,6 +110,8 @@ def _infer_reason(code, message: str, count: int) -> str:
     lowered = message.lower()
     if "timed out" in lowered or code == "timeout":
         return "timeout"
+    if "quota" in lowered:
+        return "quota_exceeded"
     if "rate-limited" in lowered or "rate limit" in lowered:
         return "rate_limited"
     if "access denied" in lowered or "access to the requested page was denied" in lowered:

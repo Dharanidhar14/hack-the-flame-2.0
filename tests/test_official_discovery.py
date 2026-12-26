@@ -329,9 +329,12 @@ def test_find_enforces_freshness_on_official_resolved_source(monkeypatch):
     async def fake_download(session, address, account=None):
         return address, "<p>Widgetex Form 10-K revenue 100 million.</p>"
 
+    async def fake_discover_empty(query, hint, **kwargs):
+        return []
+
     monkeypatch.setattr(official, "resolve", fake_resolve)
     monkeypatch.setattr(search, "download", fake_download)
-    monkeypatch.setattr(search, "discover_public", lambda *a, **k: pytest.fail("Should not call DDGS"))
+    monkeypatch.setattr(search, "discover_public", fake_discover_empty)
 
     res = asyncio.run(search.find({
         "contract": "agent-search/1",
