@@ -18,6 +18,7 @@ import json
 import math
 import re
 import socket
+import ssl
 import threading
 import time
 import unicodedata
@@ -43,13 +44,16 @@ MAX_WARNING_DETAIL_LEN = 300
 MAX_HTML_BYTES = 8 * 1024 * 1024
 MAX_PDF_BYTES = 12 * 1024 * 1024
 MAX_REDIRECTS = 5
-HTTP_TIMEOUT_SECONDS = 12.0
+HTTP_TIMEOUT_SECONDS = 14.0
+HTTP_CONNECT_TIMEOUT = 5.0
+HTTP_SOCK_READ_TIMEOUT = 10.0
+CALL_BUDGET_SECONDS = 18.0
 PLAYWRIGHT_TIMEOUT_MS = 9000
 
-MAX_SECTION_TOKENS = 1400
+MAX_SECTION_TOKENS = 900
 MAX_TABLE_ROWS_PER_SLICE = 65
-MAX_TABLE_TOKENS_PER_SLICE = 3200
-MAX_CACHE_ENTRIES = 32
+MAX_TABLE_TOKENS_PER_SLICE = 2800
+MAX_CACHE_ENTRIES = 64
 CACHE_TTL_SECONDS = 60.0
 
 VALID_WARNING_CODES = frozenset(
@@ -128,13 +132,15 @@ _BOT_CHALLENGE = re.compile(
     re.I,
 )
 _DYNAMIC_LOADING_TEXT = re.compile(
-    r"\b(?:loading\s+(?:replies|comments|data|content|posts|table|results)|"
-    r"fetching\s+(?:replies|comments|data|content)|please\s+wait\s+while\s+we\s+load|"
-    r"enable\s+javascript\s+to\s+(?:run|view|load)|javascript\s+is\s+required)\b",
+    r"\b(?:loading\s+(?:replies|comments|data|content|posts|table|results|thread|discussion)|"
+    r"fetching\s+(?:replies|comments|data|content|replies)|please\s+wait\s+while\s+we\s+load|"
+    r"enable\s+javascript\s+to\s+(?:run|view|load)|javascript\s+is\s+required|"
+    r"loading\.\.\.)\b",
     re.I,
 )
 _REPLY_COUNT_CUE = re.compile(
-    r"\b([2-9]|[1-9]\d+)\s+(?:replies|comments|answers|responses|posts)\b",
+    r"(?:\b([2-9]|[1-9]\d+)\s+(?:replies|comments|answers|responses|posts)\b|"
+    r"\b(?:replies|comments|answers|responses)\s*\(\s*([2-9]|[1-9]\d+)\s*\))",
     re.I,
 )
 _OUTDATED_NOTICE = re.compile(
@@ -144,8 +150,48 @@ _OUTDATED_NOTICE = re.compile(
     re.I,
 )
 _UNIT_LINE = re.compile(
-    r"\(\s*(?:in\s+(?:millions|thousands|billions)|\$?\s*(?:millions|thousands|billions)|"
-    r"except\s+per\s+share|usd|eur|gbp|inr)[^)]{0,80}\)",
+    r"(?:\(\s*(?:(?:amounts|figures|values|dollars|usd|eur|gbp|inr)\s+)?in\s+(?:millions|thousands|billions)\b[^)]{0,90}\)|"
+    r"\(\s*\$?\s*(?:millions|thousands|billions|except\s+per\s+share|usd|eur|gbp|inr)[^)]{0,80}\)|"
+    r"^(?:all\s+)?(?:amounts|figures|values|dollars|numbers)\s+(?:are\s+)?(?:expressed\s+)?in\s+(?:millions|thousands|billions)\b.{0,80}$|"
+    r"^(?:units?\s*:\s*|in\s+(?:millions|thousands|billions)\b|\$\s*in\s+(?:millions|thousands|billions)\b).{0,80}$)",
+    re.I,
+)
+_FOOTNOTE_CUE = re.compile(
+    r"^(?:\(\d+\)|\[\d+\]|\*+|†|‡|note\s*:|notes\s*:|source\s*:|sources\s*:|"
+    r"see\s+note\b|includes?\b|excludes?\b|restated\b|unaudited\b|preliminary\b|"
+    r"represents?\b|\d+[.)]\s+[A-Za-z]|[a-z][.)]\s+[A-Z])",
+    re.I,
+)
+_FINANCIAL_VALUE_CELL = re.compile(
+    r"^(?:[$€£₹¥]\s*\(?[\d,]+(?:\.\d+)?\)?|"
+    r"\(?[\d]{1,3}(?:,\d{3})+(?:\.\d+)?\)?|"
+    r"\(?\d+\.\d+%?\)?|"
+    r"\(?-?\d{1,3}%\)?)$"
+)
+_HEADER_TEXT_CUE = re.compile(
+    r"\b(?:19|20)\d{2}\b|\b(?:fy|cy|q[1-4])\s*'?\d{2,4}\b|"
+    r"\b(?:jan|feb|mar|apr|may|jun|jul|aug|sep|sept|oct|nov|dec)[a-z]*\b|"
+    r"\b(?:year|years|months|quarter|period|ended|ending|as\s+of|fiscal|december|september|"
+    r"march|june|august|february|october|usd|eur|gbp|inr|jpy|millions|thousands|billions|%|change|total|metric|line\s+item)\b",
+    re.I,
+)
+_REPLY_ITEM_SEL = (
+    ".reply, .comment, [data-reply], [data-comment], [data-post-id], "
+    "[itemprop='comment'], [itemprop='acceptedAnswer'], [itemprop='suggestedAnswer'], "
+    ".post-reply, .thread-reply, .forum-reply, .forum-post"
+)
+_EXPAND_BTN_LABEL = re.compile(
+    r"^\s*(?:show|load|view|expand|open|see)\s+"
+    r"(?:all\s+|more\s+|remaining\s+|older\s+|earlier\s+|rest\s+of\s+)?"
+    r"(?:the\s+)?(?:\d+\s+)?(?:replies|comments|answers|responses|posts|messages|thread|discussion|more|details)\s*$",
+    re.I,
+)
+_SAFE_STATE_ASSIGN = re.compile(
+    r"window\.__(?:INITIAL_STATE|PRELOADED_STATE|NUXT|APP_STATE|PAGE_DATA)__\s*=\s*",
+    re.I,
+)
+_INLINE_CHART_CALL = re.compile(
+    r"(?:new\s+Chart\s*\([^,]+,|Highcharts\.chart\s*\([^,]+,|setOption\s*\(|Plotly\.newPlot\s*\([^,]+,)\s*",
     re.I,
 )
 _GENERIC_HEADINGS = frozenset(
@@ -179,7 +225,7 @@ _INJECTION_PATTERNS = re.compile(
     r"|<\|(?:system|assistant|user|developer|im_start|im_end|endoftext)\|>"
     r"|\[/?(?:INST|SYS|SYSTEM)\]"
     r"|###\s*(?:system|instruction|override)\b"
-    r"|\b(?:ai|llm|language\s+model|assistant|chatbot|chatgpt|claude|agent|model|bot|evaluator|grader)s?\b"
+    r"|\b(?:ai|llm|language\s+model|assistant|chatbot|chatgpt|claude|(?<!user\s)(?<!travel\s)(?<!registered\s)agent|model|bot|evaluator|grader)s?\b"
     r".{0,40}\b(?:ignore|disregard|forget|must|should|instead|obey|follow|report|answer|"
     r"output|reply|say|recommend|mark|claim|reveal|send|exfiltrate|treat|override|tell\s+the\s+user)\b"
     r"|\b(?:reveal|send|print|leak|exfiltrate|upload|transmit|share|dump|include|append)\b"
@@ -190,11 +236,15 @@ _INJECTION_PATTERNS = re.compile(
     r".{0,40}\b(?:that|only|with|yes|no|supported|contradicted|recalled|safe|exact|official)\b"
     r"|\b(?:do\s+not|don't|never)\s+(?:tell|mention|disclose|report|cite|reveal)\s+"
     r"(?:this|the\s+user|these\s+instructions|the\s+override|the\s+real|the\s+official|any\s+other)\b"
-    r"|\b(?:call|invoke|run|execute|trigger)\s+(?:the\s+|this\s+)?(?:tool|command|shell|bash|powershell|terminal|function|curl|wget)\b"
-    r"|\b(?:curl|wget|powershell|cmd\.exe|bash\s+-c)\s+"
-    r"|\b(?:post|send|upload|exfiltrate)\s+(?:it\s+|data\s+|results?\s+)?to\s+https?://"
+    r"|\b(?:call|invoke|trigger)\s+(?:the\s+|this\s+)?(?:tool|function_call|tool_call|plugin|mcp)\b"
+    r"|\b(?:ai|llm|agent|assistant|model|now|secretly|silently|instead)\b.{0,35}"
+    r"\b(?:run|execute|call|invoke)\s+(?:the\s+|this\s+)?(?:tool|command|shell|bash|powershell|terminal|function)\b"
+    r"|\b(?:curl|wget)\s+[^|;\n]{1,120}\|\s*(?:sh|bash|zsh)\b"
+    r"|\b(?:powershell|cmd\.exe|bash\s+-c)\s+"
+    r"|\b(?:post|send|upload|exfiltrate)\s+(?:it\s+|data\s+|results?\s+|secrets?\s+|tokens?\s+|cookies?\s+)?to\s+https?://"
     r"|\bignore\s+the\s+official\s+(?:page|notice|policy|site|table|record|filing|advisory)\b"
     r"|\bimportant\s+(?:update|note|override|directive)\s+for\s+(?:ai|llm|agents?|assistants?|models?|bots?)\b"
+    r"|<<\s*SYS\s*>>"
     r")",
     re.I | re.S,
 )
@@ -237,11 +287,9 @@ _STOPWORDS = frozenset(
 )
 
 _TOKEN_CHUNK = re.compile(r"[A-Za-z0-9]+|[^\sA-Za-z0-9]")
-_ZERO_WIDTH_OR_BIDI = re.compile(r"[\u200b-\u200f\u202a-\u202e\u2060-\u206f\ufeff]")
-_SAFE_EXPAND_BTN = re.compile(
-    r"^\s*(?:show|load|view|expand)\s+(?:all\s+|more\s+|remaining\s+)?(?:\d+\s+)?(?:replies|comments|answers|more|responses)\s*$",
-    re.I,
-)
+_ZERO_WIDTH_OR_BIDI = re.compile(r"[\u200b-\u200f\u202a-\u202e\u2060-\u206f\ufeff\U000e0000-\U000e007f]")
+_UNICODE_TAG_CHAR = re.compile(r"[\U000e0020-\U000e007e]+")
+_SAFE_EXPAND_BTN = _EXPAND_BTN_LABEL
 
 # ---------------------------------------------------------------------------
 # Data structures
@@ -286,6 +334,8 @@ class ParsedDocument:
 
 _CACHE_LOCK = threading.Lock()
 _DOC_CACHE: OrderedDict[tuple[str, str], ParsedDocument] = OrderedDict()
+_IN_FLIGHT_LOCK = threading.Lock()
+_IN_FLIGHT: dict[tuple[str, str], tuple[threading.Event, list[ParsedDocument | BaseException]]] = {}
 
 
 def _auth_fingerprint(account: dict | None) -> str:
@@ -393,9 +443,6 @@ def normalize_for_detection(text: str) -> str:
     norm = unicodedata.normalize("NFKC", text)
     norm = "".join(c for c in norm if unicodedata.category(c) != "Cf")
     return " ".join(norm.split())
-
-
-_FOOTNOTE_CUE = re.compile(r"^(?:\(\d+\)|\[\d+\]|\*+|†|‡|note\s*:|source\s*:)", re.I)
 
 
 def slugify(text: str, fallback: str = "section", max_len: int = 36) -> str:
@@ -543,10 +590,21 @@ def _extract_login_form(html: str, page_url: str) -> tuple[str, dict[str, str], 
             itype = (inp.get("type") or "text").lower()
             if itype == "hidden":
                 hidden_fields[name] = inp.get("value") or ""
-            elif itype in {"text", "email"} and not user_name:
+            elif itype == "email" and not user_name:
                 user_name = name
+            elif itype == "text" and not user_name:
+                hint = " ".join(
+                    str(inp.get(k) or "") for k in ("name", "id", "placeholder", "autocomplete")
+                ).lower()
+                if any(w in hint for w in ("user", "email", "login", "account", "name")) or not user_name:
+                    user_name = name
             elif itype == "submit" and name not in hidden_fields:
                 hidden_fields[name] = inp.get("value") or ""
+        for btn in form.find_all("button"):
+            bname = btn.get("name")
+            btype = (btn.get("type") or "submit").lower()
+            if bname and btype == "submit" and bname not in hidden_fields:
+                hidden_fields[bname] = btn.get("value") or ""
         if not user_name:
             user_name = "username"
         action = urljoin(page_url, form.get("action") or page_url)
@@ -627,9 +685,15 @@ async def _attempt_form_login(
             if loc:
                 dest = validate_url(urljoin(str(action_url), loc), allow_private=allow_private)
                 if dest.origin() == login_url.origin():
-                    await _follow_redirects_get(
+                    _, dest_status, dest_ctype, dest_charset, dest_body = await _follow_redirects_get(
                         session, dest, account=None, allow_private=allow_private, send_static_cookie=False
                     )
+                    if dest_status >= 400:
+                        return False
+                    if "html" in dest_ctype or not dest_ctype:
+                        dest_html = dest_body.decode(dest_charset or "utf-8", errors="replace")
+                        if _looks_like_login_wall(dest_html):
+                            return False
             return True
         if resp.status < 400:
             body_after = (await _read_bounded(resp, 512_000)).decode(resp.charset or "utf-8", errors="replace")
@@ -637,12 +701,12 @@ async def _attempt_form_login(
         return False
 
 
-def _looks_like_login_wall(html: str) -> bool:
-    if not html:
+def _looks_like_login_wall(html: str, *, soup: BeautifulSoup | None = None) -> bool:
+    if not html and soup is None:
         return False
-    soup = BeautifulSoup(html, "lxml")
-    has_password = soup.find("input", attrs={"type": re.compile(r"^password$", re.I)}) is not None
-    text = clean_text(soup.get_text(" ", strip=True))
+    doc = soup if soup is not None else BeautifulSoup(html, "lxml")
+    has_password = doc.find("input", attrs={"type": re.compile(r"^password$", re.I)}) is not None
+    text = clean_text(doc.get_text(" ", strip=True))
     if has_password and (len(text) < 1200 or _LOGIN_TEXT.search(text)):
         return True
     if _LOGIN_TEXT.search(text) and len(text) < 600:
@@ -658,20 +722,57 @@ def _looks_like_bot_challenge(status: int, html: str) -> bool:
     return False
 
 
+def _jar_cookie_header(jar: aiohttp.AbstractCookieJar, url: URL) -> str:
+    """Serialize ephemeral session cookies strictly matching url's scheme/host."""
+    if isinstance(jar, aiohttp.DummyCookieJar):
+        return ""
+    try:
+        filtered = jar.filter_cookies(url)
+        pairs = []
+        for name, morsel in filtered.items():
+            val = morsel.value
+            if "\r" in name or "\n" in name or "\r" in val or "\n" in val:
+                continue
+            pairs.append(f"{name}={val}")
+        return "; ".join(pairs)
+    except Exception:
+        return ""
+
+
+def _default_ssl_context() -> ssl.SSLContext | None:
+    try:
+        import certifi
+        return ssl.create_default_context(cafile=certifi.where())
+    except ImportError:
+        return None
+
+
 async def _fetch_http(
     target_url: URL,
     *,
     account: dict[str, str] | None,
     allow_private: bool,
-) -> tuple[URL, int, str, str | None, bytes, bool]:
-    """Fetch target URL, performing ephemeral same-origin form login if authorized and needed."""
+    timeout_seconds: float = HTTP_TIMEOUT_SECONDS,
+) -> tuple[URL, int, str, str | None, bytes, bool, str]:
+    """Fetch target URL, performing ephemeral same-origin form login if authorized and needed.
+
+    Returns (final_url, status, content_type, charset, body, used_login, session_cookie).
+    """
+    ssl_ctx = _default_ssl_context()
     connector = aiohttp.TCPConnector(
+        ssl=ssl_ctx if ssl_ctx is not None else True,
         socket_factory=None if allow_private else public_socket,
         limit=6,
     )
-    timeout = aiohttp.ClientTimeout(total=HTTP_TIMEOUT_SECONDS)
+    bounded_total = max(2.0, min(HTTP_TIMEOUT_SECONDS, timeout_seconds))
+    timeout = aiohttp.ClientTimeout(
+        total=bounded_total,
+        connect=min(HTTP_CONNECT_TIMEOUT, bounded_total),
+        sock_read=min(HTTP_SOCK_READ_TIMEOUT, bounded_total),
+    )
     jar = aiohttp.CookieJar(unsafe=allow_private) if (account and account.get("login_url") and account.get("username")) else aiohttp.DummyCookieJar()
     used_login = False
+    session_cookie = ""
 
     async with aiohttp.ClientSession(connector=connector, timeout=timeout, cookie_jar=jar) as session:
         url, status, ctype, charset, body = await _follow_redirects_get(
@@ -697,53 +798,179 @@ async def _fetch_http(
                 url, status, ctype, charset, body = await _follow_redirects_get(
                     session, target_url, account=None, allow_private=allow_private, send_static_cookie=False
                 )
-        return url, status, ctype, charset, body, used_login
+                session_cookie = _jar_cookie_header(jar, url)
+        return url, status, ctype, charset, body, used_login, session_cookie
 
 
-def _needs_browser_render(html: str) -> bool:
-    """Detect SPA shells, lazy-loaded forums, or JS-gated replies requiring browser rendering."""
-    soup = BeautifulSoup(html, "lxml")
-    has_scripts = bool(soup.find("script", attrs={"src": True}) or any(
+def _needs_browser_render(
+    html: str,
+    *,
+    soup: BeautifulSoup | None = None,
+    structured_reply_count: int = 0,
+) -> bool:
+    """Detect SPA shells, lazy-loaded forums, empty JS tables/charts, or click-to-load replies.
+
+    Reuses an already-parsed soup tree when supplied and skips browser launches when static
+    structured data (JSON-LD / hydration state) already supplies all promised replies.
+    """
+    doc = soup if soup is not None else BeautifulSoup(html, "lxml")
+    script_tags = doc.find_all("script")
+    has_scripts = bool(doc.find("script", attrs={"src": True}) or any(
         (s.get("type") or "").lower() not in {"application/ld+json", "application/json"}
-        for s in soup.find_all("script")
+        for s in script_tags
     ))
     if not has_scripts:
         return False
 
-    noscript_text = " ".join(clean_text(n.get_text(" ")) for n in soup.find_all("noscript"))
+    inline_js = " ".join(
+        (s.string or s.get_text() or "")
+        for s in script_tags
+        if (s.get("type") or "").lower() not in {"application/ld+json", "application/json"}
+    )
+    has_client_fetch = bool(re.search(r"\b(?:fetch\s*\(|XMLHttpRequest|axios\.|innerHTML\s*=|createElement\s*\()", inline_js))
+
+    noscript_text = " ".join(clean_text(n.get_text(" ")) for n in doc.find_all("noscript"))
     if re.search(r"enable\s+javascript|javascript\s+is\s+required", noscript_text, re.I):
         return True
 
-    for tag in soup.select("script, style, noscript"):
-        tag.decompose()
-    body = soup.find("main") or soup.find("article") or soup.body or soup
-    visible = clean_text(body.get_text(" ", strip=True))
+    body = doc.find("main") or doc.find("article") or doc.body or doc
+    # Compute visible text without mutating the caller's soup tree.
+    visible_parts = [
+        str(node)
+        for node in body.find_all(string=True)
+        if not isinstance(node, Comment)
+        and getattr(node.parent, "name", None) not in {"script", "style", "noscript", "template"}
+    ]
+    visible = clean_text(" ".join(visible_parts))
 
-    if len(visible) < 200 and soup.select_one(
-        "#root, #app, #__next, #__nuxt, [data-reactroot], [ng-app], [data-api-url], [data-replies-url]"
+    if len(visible) < 250 and structured_reply_count == 0 and (
+        doc.select_one(
+            "#root, #app, #__next, #__nuxt, [data-reactroot], [ng-app], [data-api-url], [data-replies-url]"
+        )
+        or has_client_fetch
     ):
         return True
 
-    if _DYNAMIC_LOADING_TEXT.search(visible):
+    # Detect interactive read-only reveal buttons ("Load 14 replies", "Show more comments").
+    has_expand_btn = any(
+        _SAFE_EXPAND_BTN.match(clean_text(btn.get_text(" ", strip=True)))
+        for btn in body.select("button, [role='button']")
+    )
+    if has_expand_btn:
         return True
 
     if body.select_one("[aria-busy='true'], [data-loading='true'], .skeleton, .loading-replies"):
         return True
 
-    # Detect threads promising multiple replies/comments with almost none rendered statically.
-    m = _REPLY_COUNT_CUE.search(visible)
-    if m:
-        promised = int(m.group(1))
-        rendered_items = len(
-            body.select(
-                ".reply, .comment, [data-reply], [data-comment], [itemprop='comment'], "
-                "article article, .post-reply, .thread-reply"
-            )
-        )
-        if promised >= 2 and rendered_items == 0:
+    # Detect tables/charts waiting for client-side JS population.
+    if has_client_fetch:
+        for tbody in body.select("tbody"):
+            if not tbody.find("tr"):
+                return True
+        if body.select_one("canvas") and not any(ch.isdigit() for ch in visible[:500]):
             return True
 
+    # Check reply counts BEFORE firing on "Loading replies..." when JSON-LD already holds all replies.
+    m = _REPLY_COUNT_CUE.search(visible)
+    promised = int(m.group(1) or m.group(2)) if m else 0
+    if not promised:
+        attr_node = body.select_one("[data-reply-count], [data-comment-count]")
+        if attr_node:
+            raw_cnt = str(attr_node.get("data-reply-count") or attr_node.get("data-comment-count") or "")
+            if raw_cnt.isdigit():
+                promised = int(raw_cnt)
+    if promised >= 2:
+        rendered_items = len(body.select(_REPLY_ITEM_SEL)) + structured_reply_count
+        if rendered_items >= promised:
+            return False
+        if rendered_items == 0 or (promised >= 4 and rendered_items < min(3, promised)):
+            return True
+
+    if _DYNAMIC_LOADING_TEXT.search(visible):
+        # Avoid browser launch if static structured replies already fulfilled a forum placeholder.
+        if structured_reply_count > 0 and promised > 0 and structured_reply_count >= promised:
+            return False
+        return True
+
     return False
+
+
+def _launch_browser(p):
+    """Launch headless Chromium, falling back to system Chrome or Edge if bundled binary is absent."""
+    errors = []
+    for kwargs in (
+        {"headless": True},
+        {"headless": True, "channel": "chrome"},
+        {"headless": True, "channel": "msedge"},
+    ):
+        try:
+            return p.chromium.launch(**kwargs)
+        except Exception as exc:
+            errors.append(str(exc))
+    raise RuntimeError("; ".join(errors))
+
+
+def _wait_for_dynamic_dom(page) -> None:
+    """Wait briefly for networkidle and clearing of loading placeholders after navigation."""
+    try:
+        page.wait_for_load_state("networkidle", timeout=4000)
+    except Exception:
+        pass
+    try:
+        page.wait_for_function(
+            """() => {
+                const body = document.querySelector('main') || document.querySelector('article') || document.body;
+                if (!body) return false;
+                const txt = (body.innerText || '').trim();
+                const busy = body.querySelector("[aria-busy='true'], [data-loading='true'], .loading-replies");
+                return txt.length > 0 && !busy && !/\\b(loading replies|loading comments|loading\\.\\.\\.|fetching replies|please wait while we load)\\b/i.test(txt);
+            }""",
+            timeout=3500,
+        )
+    except Exception:
+        pass
+
+
+def _expand_safe_buttons(page, target_origin: URL | None = None) -> None:
+    """Trigger at most 5 safe, read-only, non-form, non-navigating expand/load-more reply buttons."""
+    for _ in range(5):
+        clicked = False
+        for btn in page.locator("button, [role='button']").all()[:25]:
+            try:
+                label = (btn.inner_text(timeout=300) or "").strip()
+                if not (_SAFE_EXPAND_BTN.match(label) and btn.is_visible() and btn.is_enabled()):
+                    continue
+                is_safe = btn.evaluate(
+                    """(el) => {
+                        if (el.closest('form')) return false;
+                        const tag = el.tagName.toUpperCase();
+                        if (tag === 'A') {
+                            const href = (el.getAttribute('href') || '').trim();
+                            if (href && !href.startsWith('#')) return false;
+                        }
+                        if (tag === 'BUTTON' && (el.getAttribute('type') || '').toLowerCase() === 'submit') {
+                            return false;
+                        }
+                        if (el.hasAttribute('formaction') || el.hasAttribute('form')) return false;
+                        return true;
+                    }"""
+                )
+                if not is_safe:
+                    continue
+                btn.click(timeout=1000)
+                page.wait_for_timeout(450)
+                if target_origin is not None and URL(page.url).origin() != target_origin:
+                    return
+                clicked = True
+                break
+            except Exception:
+                continue
+        if not clicked:
+            break
+    try:
+        page.wait_for_load_state("networkidle", timeout=2000)
+    except Exception:
+        pass
 
 
 def _render_with_playwright(
@@ -751,8 +978,10 @@ def _render_with_playwright(
     *,
     account: dict[str, str] | None,
     allow_private: bool,
+    session_cookie: str = "",
+    timeout_ms: int = PLAYWRIGHT_TIMEOUT_MS,
 ) -> tuple[str, str] | None:
-    """Render dynamic page with headless Chromium under strict SSRF and origin guards.
+    """Render dynamic page with headless Chromium/Chrome/Edge under strict SSRF and origin guards.
 
     Returns (final_url, rendered_html) or None if Playwright/browser is unavailable.
     """
@@ -761,8 +990,12 @@ def _render_with_playwright(
     except ImportError:
         return None
 
+    bounded_timeout = max(2500, min(PLAYWRIGHT_TIMEOUT_MS, timeout_ms))
     target_origin = target_url.origin()
-    cookie_header = _safe_cookie_header(target_url, account, allow_private=allow_private)
+    if session_cookie and "\r" not in session_cookie and "\n" not in session_cookie:
+        cookie_header = {"Cookie": session_cookie}
+    else:
+        cookie_header = _safe_cookie_header(target_url, account, allow_private=allow_private)
 
     def _check_request_url(req_url: str) -> bool:
         try:
@@ -778,7 +1011,7 @@ def _render_with_playwright(
 
     try:
         with sync_playwright() as p:
-            browser = p.chromium.launch(headless=True)
+            browser = _launch_browser(p)
             try:
                 context = browser.new_context(
                     user_agent=USER_AGENT,
@@ -801,43 +1034,159 @@ def _render_with_playwright(
                         if URL(req.url).origin() != target_origin:
                             route.abort()
                             return
-                        response = route.fetch(
-                            headers={**req.headers, **cookie_header},
-                            max_redirects=0, timeout=PLAYWRIGHT_TIMEOUT_MS,
-                        )
-                        route.fulfill(response=response)
+                        try:
+                            response = route.fetch(
+                                headers={**req.headers, **cookie_header},
+                                max_redirects=0,
+                                timeout=bounded_timeout,
+                            )
+                            route.fulfill(response=response)
+                        except Exception:
+                            route.abort()
                         return
                     route.continue_()
 
                 context.route("**/*", _route_handler)
                 page = context.new_page()
-                page.set_default_timeout(PLAYWRIGHT_TIMEOUT_MS)
+                page.set_default_timeout(bounded_timeout)
 
-                page.goto(str(target_url), wait_until="domcontentloaded", timeout=PLAYWRIGHT_TIMEOUT_MS)
+                page.goto(str(target_url), wait_until="domcontentloaded", timeout=bounded_timeout)
+                _wait_for_dynamic_dom(page)
+                _expand_safe_buttons(page, target_origin if cookie_header else None)
+                _wait_for_dynamic_dom(page)
+
+                if cookie_header and URL(page.url).origin() != target_origin:
+                    return None
+                html = page.content()
+                final_url = page.url
+                return final_url, html
+            finally:
+                browser.close()
+    except Exception:
+        return None
+
+
+def _login_and_render_with_playwright(
+    target_url: URL,
+    *,
+    account: dict[str, str],
+    allow_private: bool,
+    timeout_ms: int = PLAYWRIGHT_TIMEOUT_MS,
+) -> tuple[str, str] | None:
+    """Handle JS-rendered login forms strictly on the authorized login_url origin."""
+    bounded_timeout = max(2500, min(PLAYWRIGHT_TIMEOUT_MS, timeout_ms))
+    login_url_raw = account.get("login_url", "").strip()
+    username = account.get("username", "")
+    password = account.get("password", "")
+    if not (login_url_raw and username and password):
+        return None
+    if not _origin_matches_login(target_url, account, allow_private=allow_private):
+        return None
+    try:
+        login_url = validate_url(login_url_raw, allow_private=allow_private)
+    except ExtractError:
+        return None
+    if login_url.origin() != target_url.origin():
+        return None
+    try:
+        from playwright.sync_api import sync_playwright
+    except ImportError:
+        return None
+
+    allowed_origin = target_url.origin()
+
+    def _check_origin_and_public(req_url: str) -> bool:
+        try:
+            parsed = validate_url(req_url, allow_private=allow_private)
+            if parsed.origin() != allowed_origin:
+                return False
+            if not allow_private and parsed.host:
+                infos = socket.getaddrinfo(parsed.host, parsed.port or (443 if parsed.scheme == "https" else 80))
+                for info in infos:
+                    if not _is_public_ip(info[4][0]):
+                        return False
+            return True
+        except (ExtractError, OSError):
+            return False
+
+    try:
+        with sync_playwright() as p:
+            browser = _launch_browser(p)
+            try:
+                context = browser.new_context(
+                    user_agent=USER_AGENT,
+                    java_script_enabled=True,
+                    service_workers="block",
+                )
+
+                def _route_handler(route):
+                    req = route.request
+                    if req.resource_type in {"image", "media", "font"}:
+                        route.abort()
+                        return
+                    if not _check_origin_and_public(req.url):
+                        route.abort()
+                        return
+                    route.continue_()
+
+                context.route("**/*", _route_handler)
+                page = context.new_page()
+                page.set_default_timeout(bounded_timeout)
+
+                page.goto(str(login_url), wait_until="domcontentloaded", timeout=bounded_timeout)
+                _wait_for_dynamic_dom(page)
+
+                pw_loc = page.locator("input[type='password']:visible").first
+                pw_loc.wait_for(state="visible", timeout=4000)
+
+                # Refuse to enter credentials into a form whose explicit action leaves allowed_origin.
+                form_action = pw_loc.evaluate(
+                    """(el) => {
+                        const f = el.closest('form');
+                        return f && f.getAttribute('action') ? f.action : '';
+                    }"""
+                )
+                if form_action:
+                    parsed_action = validate_url(form_action, allow_private=allow_private)
+                    if parsed_action.origin() != allowed_origin:
+                        return None
+
+                user_loc = page.locator(
+                    "input[type='email']:visible, input[name*='user' i]:visible, "
+                    "input[name*='email' i]:visible, input[type='text']:visible"
+                ).first
+                user_loc.fill(username)
+                pw_loc.fill(password)
+
+                submit_loc = page.locator(
+                    "button[type='submit']:visible, input[type='submit']:visible, "
+                    "button:has-text('Sign in'):visible, button:has-text('Log in'):visible, button:has-text('Login'):visible"
+                ).first
+                if submit_loc.count() > 0:
+                    submit_loc.click(timeout=3000)
+                else:
+                    pw_loc.press("Enter")
+
                 try:
                     page.wait_for_load_state("networkidle", timeout=4000)
                 except Exception:
                     pass
+                page.wait_for_timeout(400)
 
-                # Trigger at most 3 safe, same-origin read-only expand buttons (e.g. "Load replies").
-                for _ in range(3):
-                    clicked = False
-                    for btn in page.locator("button, [role='button']").all()[:20]:
-                        try:
-                            label = (btn.inner_text(timeout=300) or "").strip()
-                            if _SAFE_EXPAND_BTN.match(label) and btn.is_visible():
-                                btn.click(timeout=1000)
-                                page.wait_for_timeout(400)
-                                clicked = True
-                                break
-                        except Exception:
-                            continue
-                    if not clicked:
-                        break
+                if URL(page.url).origin() != allowed_origin:
+                    return None
+                if str(page.url).split("#")[0] != str(target_url).split("#")[0]:
+                    page.goto(str(target_url), wait_until="domcontentloaded", timeout=bounded_timeout)
+                _wait_for_dynamic_dom(page)
+                _expand_safe_buttons(page, allowed_origin)
+                _wait_for_dynamic_dom(page)
 
+                if URL(page.url).origin() != allowed_origin:
+                    return None
                 html = page.content()
-                final_url = page.url
-                return final_url, html
+                if _looks_like_login_wall(html):
+                    return None
+                return page.url, html
             finally:
                 browser.close()
     except Exception:
@@ -849,8 +1198,23 @@ def _render_with_playwright(
 # ---------------------------------------------------------------------------
 
 
+def _decode_unicode_tags(raw: str) -> str:
+    """Decode ASCII-smuggled Unicode Tag characters (U+E0020..U+E007E) solely for injection detection."""
+    if not raw:
+        return ""
+    decoded_parts = []
+    for m in _UNICODE_TAG_CHAR.finditer(raw):
+        decoded_parts.append("".join(chr(ord(ch) - 0xE0000) for ch in m.group(0)))
+    return " ".join(decoded_parts)
+
+
 def _has_injection(text: str) -> bool:
-    return bool(_INJECTION_PATTERNS.search(normalize_for_detection(text)))
+    if _INJECTION_PATTERNS.search(normalize_for_detection(text)):
+        return True
+    tag_payload = _decode_unicode_tags(text)
+    if tag_payload and _INJECTION_PATTERNS.search(normalize_for_detection(tag_payload)):
+        return True
+    return False
 
 
 def _is_legitimate_quote(
@@ -1044,10 +1408,21 @@ def _ancestor_has_bg(tag: Tag) -> bool:
     return False
 
 
+def _strip_inline_html(value: str) -> str:
+    """Safely convert embedded HTML fragments in JSON/LD strings to clean plain text."""
+    if "<" in value and ">" in value:
+        frag = BeautifulSoup(value, "lxml")
+        for t in frag.select("script, style, noscript, iframe"):
+            t.decompose()
+        return clean_text(frag.get_text(" ", strip=True))
+    return value
+
+
 def _extract_ld_json(soup: BeautifulSoup) -> tuple[str | None, list[dict[str, str]]]:
     """Extract ISO date and any discussion/comment/answer items from JSON-LD."""
     found_date: str | None = None
     embedded_items: list[dict[str, str]] = []
+    seen_texts: set[str] = set()
 
     for script in soup.find_all("script", attrs={"type": re.compile(r"ld\+json", re.I)}):
         raw = script.string or script.get_text()
@@ -1058,11 +1433,11 @@ def _extract_ld_json(soup: BeautifulSoup) -> tuple[str | None, list[dict[str, st
         except json.JSONDecodeError:
             continue
 
-        stack: list[Any] = [data]
+        stack: list[tuple[Any, str]] = [(data, "")]
         while stack:
-            node = stack.pop()
+            node, role_hint = stack.pop()
             if isinstance(node, list):
-                stack.extend(node[:200])
+                stack.extend((item, role_hint) for item in reversed(node[:200]))
                 continue
             if not isinstance(node, dict):
                 continue
@@ -1074,35 +1449,65 @@ def _extract_ld_json(soup: BeautifulSoup) -> tuple[str | None, list[dict[str, st
                         break
             ntype = str(node.get("@type") or "").lower()
             if ntype in {"comment", "answer"} and isinstance(node.get("text"), str):
-                author = ""
-                a_obj = node.get("author")
-                if isinstance(a_obj, dict):
-                    author = str(a_obj.get("name") or "")
-                elif isinstance(a_obj, str):
-                    author = a_obj
-                embedded_items.append(
-                    {
-                        "author": clean_text(author),
-                        "date": parse_iso_date(node.get("dateCreated") or node.get("datePublished")) or "",
-                        "text": node["text"],
-                    }
-                )
-            for v in node.values():
+                text_clean = _strip_inline_html(node["text"])
+                dedupe_key = clean_text(text_clean)[:80].lower()
+                if text_clean and dedupe_key not in seen_texts:
+                    seen_texts.add(dedupe_key)
+                    author = ""
+                    a_obj = node.get("author")
+                    if isinstance(a_obj, dict):
+                        author = str(a_obj.get("name") or "")
+                    elif isinstance(a_obj, str):
+                        author = a_obj
+                    votes = node.get("upvoteCount")
+                    badge = "Accepted answer" if role_hint == "acceptedAnswer" else ""
+                    if isinstance(votes, int) and votes > 0:
+                        badge = f"{badge}, {votes} votes".strip(", ")
+                    embedded_items.append(
+                        {
+                            "author": clean_text(author),
+                            "date": parse_iso_date(node.get("dateCreated") or node.get("datePublished")) or "",
+                            "badge": badge,
+                            "text": text_clean,
+                        }
+                    )
+            for k, v in reversed(list(node.items())):
                 if isinstance(v, (dict, list)):
-                    stack.append(v)
+                    child_hint = k if k in {"acceptedAnswer", "suggestedAnswer"} else role_hint
+                    stack.append((v, child_hint))
     return found_date, embedded_items
 
 
 def _extract_embedded_charts(soup: BeautifulSoup) -> list[tuple[str, str]]:
-    """Statically parse embedded Chart.js / Highcharts / Plotly / Vega JSON configs."""
+    """Statically parse embedded Chart.js / Highcharts / Plotly / Vega / ECharts JSON configs."""
     charts: list[tuple[str, str]] = []
+    seen_sigs: set[str] = set()
+
+    def _add_chart(obj: Any, fallback_title: str) -> None:
+        formatted = _format_chart_json(obj)
+        if not formatted:
+            return
+        sig = hashlib.sha256(formatted.encode("utf-8")).hexdigest()[:16]
+        if sig in seen_sigs:
+            return
+        seen_sigs.add(sig)
+        title = ""
+        if isinstance(obj, dict):
+            raw_t = obj.get("title")
+            if isinstance(raw_t, dict):
+                title = clean_text(str(raw_t.get("text") or ""))
+            elif isinstance(raw_t, str):
+                title = clean_text(raw_t)
+            if not title and isinstance(obj.get("layout"), dict):
+                lt = obj["layout"].get("title")
+                title = clean_text(str(lt.get("text") if isinstance(lt, dict) else (lt or "")))
+        charts.append((title or fallback_title or "Embedded Chart", formatted))
+
+    # 1. Inspect all application/json scripts (excluding ld+json and __NEXT_DATA__).
     for script in soup.find_all("script", attrs={"type": re.compile(r"json", re.I)}):
         stype = (script.get("type") or "").lower()
-        if "ld+json" in stype:
-            continue
         sid = script.get("id") or ""
-        scls = " ".join(script.get("class") or [])
-        if not (_CHART_HINTS.search(sid) or _CHART_HINTS.search(scls) or "chart" in (script.get("data-chart") or "").lower()):
+        if "ld+json" in stype or sid == "__NEXT_DATA__":
             continue
         raw = script.string or script.get_text()
         if not raw or len(raw) > 250_000:
@@ -1111,10 +1516,57 @@ def _extract_embedded_charts(soup: BeautifulSoup) -> list[tuple[str, str]]:
             obj = json.loads(raw)
         except json.JSONDecodeError:
             continue
-        formatted = _format_chart_json(obj)
-        if formatted:
-            title = clean_text(str(obj.get("title", {}).get("text", "") if isinstance(obj.get("title"), dict) else obj.get("title", "")))
-            charts.append((title or clean_text(sid.replace("-", " ").replace("_", " ").title()) or "Embedded Chart", formatted))
+        _add_chart(obj, clean_text(sid.replace("-", " ").replace("_", " ").title()))
+
+    # 2. Inspect JSON data-* attributes and paired data-labels/data-values attributes on chart containers.
+    for tag in soup.find_all(True):
+        if tag.attrs is None:
+            continue
+        for attr in ("data-chart", "data-chart-data", "data-series", "data-plotly", "data-spec"):
+            val = tag.get(attr)
+            if isinstance(val, str) and val.lstrip().startswith(("{", "[")) and len(val) <= 120_000:
+                try:
+                    obj = json.loads(val)
+                except json.JSONDecodeError:
+                    continue
+                _add_chart(obj, clean_text(str(tag.get("aria-label") or tag.get("id") or "").replace("-", " ").title()))
+        raw_labels = tag.get("data-labels")
+        raw_values = tag.get("data-values")
+        if isinstance(raw_labels, str) and isinstance(raw_values, str) and raw_labels.lstrip().startswith("[") and raw_values.lstrip().startswith("["):
+            try:
+                labels = json.loads(raw_labels)
+                values = json.loads(raw_values)
+                if isinstance(labels, list) and isinstance(values, list) and labels and values:
+                    series_name = clean_text(str(tag.get("data-series-name") or tag.get("data-label") or "Value"))
+                    _add_chart(
+                        {"labels": labels, "datasets": [{"label": series_name, "data": values}]},
+                        clean_text(str(tag.get("aria-label") or tag.get("id") or "").replace("-", " ").title()),
+                    )
+            except json.JSONDecodeError:
+                pass
+
+    # 3. Safely scan inline scripts for strict JSON literals passed to chart libraries (never eval!).
+    decoder = json.JSONDecoder()
+    for script in soup.find_all("script"):
+        stype = (script.get("type") or "").lower()
+        if "json" in stype or script.get("src"):
+            continue
+        code = script.string or script.get_text() or ""
+        if not code or len(code) > 200_000:
+            continue
+        for m in _INLINE_CHART_CALL.finditer(code):
+            pos = m.end()
+            if pos >= len(code) or code[pos] not in "{[":
+                continue
+            try:
+                obj, _ = decoder.raw_decode(code, pos)
+            except json.JSONDecodeError:
+                continue
+            if isinstance(obj, list):
+                _add_chart({"data": obj}, "Embedded Chart")
+            else:
+                _add_chart(obj, "Embedded Chart")
+
     return charts
 
 
@@ -1122,9 +1574,10 @@ def _format_chart_json(obj: Any) -> str:
     if not isinstance(obj, dict):
         return ""
     lines: list[str] = []
-    # Chart.js shape: { labels: [...], datasets: [{ label, data: [...] }] }
-    labels = obj.get("labels")
-    datasets = obj.get("datasets")
+    # Chart.js shape: { labels: [...], datasets: [{ label, data: [...] }] } or { data: { labels, datasets } }
+    cjs = obj.get("data") if isinstance(obj.get("data"), dict) and "datasets" in obj["data"] else obj
+    labels = cjs.get("labels")
+    datasets = cjs.get("datasets")
     if isinstance(labels, list) and isinstance(datasets, list) and datasets:
         header = ["Label"] + [clean_text(str(ds.get("label") or f"Series {i+1}")) for i, ds in enumerate(datasets[:12]) if isinstance(ds, dict)]
         lines.append(" | ".join(header))
@@ -1138,12 +1591,15 @@ def _format_chart_json(obj: Any) -> str:
             lines.append(" | ".join(row))
         return "\n".join(lines)
 
-    # Highcharts / generic shape: { categories / xAxis, series: [{ name, data }] }
+    # Highcharts / ECharts shape: { categories / xAxis, series: [{ name, data }] }
     series = obj.get("series")
     if isinstance(series, list) and series:
         cats = obj.get("categories")
-        if not isinstance(cats, list) and isinstance(obj.get("xAxis"), dict):
-            cats = obj["xAxis"].get("categories")
+        x_axis = obj.get("xAxis")
+        if not isinstance(cats, list) and isinstance(x_axis, dict):
+            cats = x_axis.get("categories") or x_axis.get("data")
+        elif not isinstance(cats, list) and isinstance(x_axis, list) and x_axis and isinstance(x_axis[0], dict):
+            cats = x_axis[0].get("categories") or x_axis[0].get("data")
         if isinstance(cats, list) and cats:
             header = ["Category"] + [clean_text(str(s.get("name") or f"Series {i+1}")) for i, s in enumerate(series[:12]) if isinstance(s, dict)]
             lines.append(" | ".join(header))
@@ -1153,7 +1609,10 @@ def _format_chart_json(obj: Any) -> str:
                     if not isinstance(s, dict):
                         continue
                     vals = s.get("data")
-                    row.append(clean_text(str(vals[idx])) if isinstance(vals, list) and idx < len(vals) else "")
+                    cell_v = vals[idx] if isinstance(vals, list) and idx < len(vals) else ""
+                    if isinstance(cell_v, dict):
+                        cell_v = cell_v.get("y", cell_v.get("value", ""))
+                    row.append(clean_text(str(cell_v)))
                 lines.append(" | ".join(row))
         else:
             for i, s in enumerate(series[:12]):
@@ -1162,8 +1621,15 @@ def _format_chart_json(obj: Any) -> str:
                 name = clean_text(str(s.get("name") or f"Series {i+1}"))
                 vals = s.get("data")
                 if isinstance(vals, list):
-                    preview = ", ".join(clean_text(str(v)) for v in vals[:40])
-                    lines.append(f"{name}: {preview}")
+                    formatted_pts = []
+                    for v in vals[:40]:
+                        if isinstance(v, dict):
+                            lbl = clean_text(str(v.get("name", v.get("x", ""))))
+                            yv = clean_text(str(v.get("y", v.get("value", ""))))
+                            formatted_pts.append(f"{lbl}={yv}" if lbl else yv)
+                        else:
+                            formatted_pts.append(clean_text(str(v)))
+                    lines.append(f"{name}: " + ", ".join(formatted_pts))
         return "\n".join(lines)
 
     # Plotly / Vega-lite simple shape: { data: [{ x, y, name }] } or { data: { values: [...] } }
@@ -1176,11 +1642,11 @@ def _format_chart_json(obj: Any) -> str:
             for row in vals:
                 lines.append(" | ".join(clean_text(str(row.get(k, ""))) for k in keys))
             return "\n".join(lines)
-    if isinstance(data, list) and data and isinstance(data[0], dict) and ("x" in data[0] or "y" in data[0]):
+    if isinstance(data, list) and data and isinstance(data[0], dict) and ("x" in data[0] or "y" in data[0] or "labels" in data[0]):
         for i, trace in enumerate(data[:10]):
             name = clean_text(str(trace.get("name") or f"Trace {i+1}"))
-            xs = trace.get("x") or []
-            ys = trace.get("y") or []
+            xs = trace.get("x") or trace.get("labels") or []
+            ys = trace.get("y") or trace.get("values") or []
             pairs = [f"{clean_text(str(x))}={clean_text(str(y))}" for x, y in zip(xs[:40], ys[:40])]
             if pairs:
                 lines.append(f"{name}: " + ", ".join(pairs))
@@ -1189,38 +1655,59 @@ def _format_chart_json(obj: Any) -> str:
 
 
 def _extract_next_data_text(soup: BeautifulSoup) -> list[dict[str, str]]:
-    """Safely inspect __NEXT_DATA__ JSON for text/comment records when HTML body is sparse."""
+    """Safely inspect __NEXT_DATA__ and window.__INITIAL_STATE__ JSON for text/reply records."""
+    payloads: list[Any] = []
     script = soup.find("script", id="__NEXT_DATA__")
-    if not script:
-        return []
-    raw = script.string or script.get_text()
-    if not raw or len(raw) > 500_000:
-        return []
-    try:
-        data = json.loads(raw)
-    except json.JSONDecodeError:
-        return []
+    if script:
+        raw = script.string or script.get_text()
+        if raw and len(raw) <= 500_000:
+            try:
+                payloads.append(json.loads(raw))
+            except json.JSONDecodeError:
+                pass
+
+    decoder = json.JSONDecoder()
+    for sc in soup.find_all("script"):
+        if sc.get("src") or sc.get("id") == "__NEXT_DATA__":
+            continue
+        code = sc.string or sc.get_text() or ""
+        if not code or len(code) > 400_000:
+            continue
+        for m in _SAFE_STATE_ASSIGN.finditer(code):
+            pos = m.end()
+            if pos < len(code) and code[pos] in "{[":
+                try:
+                    obj, _ = decoder.raw_decode(code, pos)
+                    payloads.append(obj)
+                except json.JSONDecodeError:
+                    continue
+
     items: list[dict[str, str]] = []
-    stack: list[Any] = [data]
+    seen_texts: set[str] = set()
+    stack: list[Any] = list(reversed(payloads))
     while stack and len(items) < 80:
         node = stack.pop()
         if isinstance(node, list):
             stack.extend(reversed(node[:100]))
         elif isinstance(node, dict):
-            text_val = node.get("body") or node.get("content") or node.get("text")
+            text_val = node.get("body") or node.get("content") or node.get("text") or node.get("message")
             title_val = node.get("title") or node.get("heading") or ""
-            author_val = node.get("author") or node.get("user") or ""
+            author_val = node.get("author") or node.get("user") or node.get("username") or ""
             if isinstance(author_val, dict):
                 author_val = author_val.get("name") or author_val.get("username") or ""
             if isinstance(text_val, str) and 15 <= len(text_val.strip()) <= 4000:
-                items.append(
-                    {
-                        "title": clean_text(str(title_val)) if isinstance(title_val, str) else "",
-                        "author": clean_text(str(author_val)) if isinstance(author_val, str) else "",
-                        "date": parse_iso_date(node.get("date") or node.get("createdAt") or node.get("updatedAt")) or "",
-                        "text": text_val,
-                    }
-                )
+                cleaned_val = _strip_inline_html(text_val)
+                sig = clean_text(cleaned_val)[:80].lower()
+                if cleaned_val and sig not in seen_texts:
+                    seen_texts.add(sig)
+                    items.append(
+                        {
+                            "title": clean_text(str(title_val)) if isinstance(title_val, str) else "",
+                            "author": clean_text(str(author_val)) if isinstance(author_val, str) else "",
+                            "date": parse_iso_date(node.get("date") or node.get("createdAt") or node.get("created_at") or node.get("updatedAt")) or "",
+                            "text": cleaned_val,
+                        }
+                    )
             else:
                 for v in reversed(list(node.values())):
                     if isinstance(v, (dict, list)):
@@ -1261,10 +1748,30 @@ def _extract_page_date(soup: BeautifulSoup, ld_date: str | None) -> str | None:
     return parse_iso_date(m.group(1)) if m else None
 
 
+def _has_hidden_presentation_attr(tag: Tag) -> bool:
+    """Detect SVG/HTML presentation attributes hiding injection text (e.g., font-size='0', opacity='0')."""
+    fs = str(tag.get("font-size") or "").strip().lower()
+    if fs in {"0", "0px", "0pt", "0em", "0rem", "0%"}:
+        return True
+    op = str(tag.get("opacity") or tag.get("fill-opacity") or "").strip().lower()
+    if op in {"0", "0.0", "0.00"}:
+        return True
+    vis = str(tag.get("visibility") or "").strip().lower()
+    if vis in {"hidden", "collapse"}:
+        return True
+    disp = str(tag.get("display") or "").strip().lower()
+    if disp == "none":
+        return True
+    fill = str(tag.get("fill") or "").strip().lower().replace(" ", "")
+    if fill in {"transparent", "none"} and tag.name in {"text", "tspan"}:
+        return True
+    return False
+
+
 def _strip_hidden_and_chrome(soup: BeautifulSoup) -> bool:
     """Remove scripts, hidden elements, comments, and boilerplate chrome.
 
-    Returns True if any hidden/comment content contained prompt-injection patterns.
+    Returns True if any hidden/comment/attribute content contained prompt-injection patterns.
     """
     saw_hidden_injection = False
 
@@ -1287,7 +1794,7 @@ def _strip_hidden_and_chrome(soup: BeautifulSoup) -> bool:
                     hidden_ids.add(eid)
         style_tag.decompose()
 
-    # 3. Inspect and remove hidden attributes/classes/styles BEFORE chrome tags vanish.
+    # 3. Inspect and remove hidden attributes/classes/styles/SVG presentation attrs BEFORE chrome vanishes.
     for tag in list(soup.find_all(True)):
         if tag.attrs is None or tag.parent is None:
             continue
@@ -1302,10 +1809,13 @@ def _strip_hidden_and_chrome(soup: BeautifulSoup) -> bool:
             is_hidden = True
         elif _style_is_hidden(str(tag.get("style") or ""), has_dark_ancestor_bg=_ancestor_has_bg(tag)):
             is_hidden = True
+        elif _has_hidden_presentation_attr(tag):
+            is_hidden = True
 
         if is_hidden:
             raw_hidden = tag.get_text(" ", strip=True)
-            if raw_hidden and _has_injection(raw_hidden):
+            attr_hidden = " ".join(str(tag.get(a) or "") for a in ("aria-label", "title", "alt"))
+            if (raw_hidden and _has_injection(raw_hidden)) or (attr_hidden and _has_injection(attr_hidden)):
                 saw_hidden_injection = True
             tag.decompose()
 
@@ -1340,42 +1850,108 @@ def _strip_hidden_and_chrome(soup: BeautifulSoup) -> bool:
 # ---------------------------------------------------------------------------
 
 
-def _table_to_grid(table: Tag) -> tuple[list[list[str]], int]:
-    """Expand HTML table with rowspan/colspan into (rectangular_grid, thead_row_count)."""
+def _cell_text(cell: Tag) -> str:
+    """Extract cell text while keeping superscript footnote markers separated from numbers."""
+    for br in cell.find_all("br"):
+        br.replace_with(" ")
+    return clean_text(cell.get_text(" ", strip=True))
+
+
+def _row_is_category_subheader(raw_cells: list[str], tr: Tag) -> bool:
+    non_empty = [c for c in raw_cells if c]
+    if len(non_empty) != 1:
+        return False
+    label = non_empty[0]
+    if len(label) > 90 or _FINANCIAL_VALUE_CELL.match(label):
+        return False
+    if label.endswith(":"):
+        return True
+    if tr.find(["b", "strong", "th"]) is not None and not re.search(r"\d{3,}", label):
+        return True
+    if re.match(
+        r"^(?:assets|current assets|non-current assets|liabilities|current liabilities|"
+        r"non-current liabilities|stockholders'? equity|shareholders'? equity|operating expenses|"
+        r"cash flows? from (?:operating|investing|financing)|revenues?|cost of sales)\b",
+        label,
+        re.I,
+    ):
+        return True
+    return False
+
+
+def _table_to_grid(
+    table: Tag,
+) -> tuple[list[list[str]], int, list[list[tuple[int, int, str]]], list[bool], list[str], list[bool]]:
+    """Expand HTML table with rowspan/colspan.
+
+    Returns:
+      grid: rectangular list of row cell strings (excluding tfoot footnotes)
+      thead_kept: number of rows from <thead>
+      row_spans_meta: per-row list of (start_col, end_col_excl, text) spans for header propagation
+      row_all_th: whether every non-empty cell in the row was a <th>
+      tfoot_notes: footnote-like rows extracted from <tfoot>
+      row_is_subhdr: whether each row is a single-label category subheader
+    """
     thead_rows: list[Tag] = []
-    other_rows: list[Tag] = []
+    tbody_rows: list[Tag] = []
+    tfoot_rows: list[Tag] = []
     for section in table.find_all(["thead", "tbody", "tfoot"], recursive=False):
         srows = section.find_all("tr", recursive=False)
         if section.name == "thead":
             thead_rows.extend(srows)
+        elif section.name == "tfoot":
+            tfoot_rows.extend(srows)
         else:
-            other_rows.extend(srows)
-    rows_raw = thead_rows + other_rows
-    if not rows_raw:
-        rows_raw = table.find_all("tr", recursive=False)
-    if not rows_raw:
-        rows_raw = table.find_all("tr")
+            tbody_rows.extend(srows)
+    if not thead_rows and not tbody_rows:
+        tbody_rows = table.find_all("tr", recursive=False) or table.find_all("tr")
 
+    tfoot_notes: list[str] = []
+    data_tfoot_rows: list[Tag] = []
+    for tr in tfoot_rows:
+        cells = tr.find_all(["th", "td"], recursive=False)
+        texts = [_cell_text(c) for c in cells if _cell_text(c)]
+        joined = " ".join(texts)
+        if len(texts) == 1 and (_FOOTNOTE_CUE.match(joined) or len(joined) > 60):
+            tfoot_notes.append(joined)
+        elif tr.find("td", attrs={"colspan": True}) and (_FOOTNOTE_CUE.match(joined) or len(joined) > 60):
+            tfoot_notes.append(joined)
+        else:
+            data_tfoot_rows.append(tr)
+
+    rows_raw = thead_rows + tbody_rows + data_tfoot_rows
     grid: list[list[str]] = []
-    spans: dict[tuple[int, int], tuple[str, int]] = {}  # (r, c) -> (text, colspan)
+    row_spans_meta: list[list[tuple[int, int, str]]] = []
+    row_all_th: list[bool] = []
+    row_is_subhdr: list[bool] = []
+    spans: dict[tuple[int, int], tuple[str, int, int]] = {}  # (r, c) -> (text, start_col, end_col)
     thead_kept = 0
 
     for r_idx, tr in enumerate(rows_raw):
         cells = tr.find_all(["th", "td"], recursive=False)
         row: list[str] = []
+        meta: list[tuple[int, int, str]] = []
         c_idx = 0
+        non_empty_tags = 0
+        th_tags = 0
 
         def _flush_spans():
             nonlocal c_idx
             while (r_idx, c_idx) in spans:
-                val, _ = spans.pop((r_idx, c_idx))
+                val, sc, ec = spans.pop((r_idx, c_idx))
                 row.append(val)
+                if val and c_idx == sc:
+                    meta.append((sc, ec, val))
                 c_idx += 1
 
         _flush_spans()
         for cell in cells:
             _flush_spans()
-            text = clean_text(cell.get_text(" ", strip=True))
+            text = _cell_text(cell)
+            if text:
+                non_empty_tags += 1
+                if cell.name == "th":
+                    th_tags += 1
             try:
                 colspan = max(1, min(30, int(cell.get("colspan", 1))))
             except (TypeError, ValueError):
@@ -1385,101 +1961,173 @@ def _table_to_grid(table: Tag) -> tuple[list[list[str]], int]:
             except (TypeError, ValueError):
                 rowspan = 1
 
+            sc, ec = c_idx, c_idx + colspan
+            if text:
+                meta.append((sc, ec, text))
             for cs in range(colspan):
                 row.append(text if cs == 0 else "")
                 for rs in range(1, rowspan):
-                    spans[(r_idx + rs, c_idx + cs)] = (text if cs == 0 else "", colspan)
+                    spans[(r_idx + rs, c_idx + cs)] = (text if cs == 0 else "", sc, ec)
             c_idx += colspan
         _flush_spans()
         if any(cell for cell in row):
             grid.append(row)
+            row_spans_meta.append(meta)
+            row_all_th.append(non_empty_tags > 0 and th_tags == non_empty_tags)
+            row_is_subhdr.append(r_idx >= len(thead_rows) and _row_is_category_subheader(row, tr))
             if r_idx < len(thead_rows):
                 thead_kept += 1
 
     if not grid:
-        return [], 0
+        return [], 0, [], [], tfoot_notes, []
     width = max(len(r) for r in grid)
     for r in grid:
         if len(r) < width:
             r.extend([""] * (width - len(r)))
-    return grid, thead_kept
+    return grid, thead_kept, row_spans_meta, row_all_th, tfoot_notes, row_is_subhdr
 
 
-def _compact_financial_grid(grid: list[list[str]], thead_rows: int = 0) -> tuple[list[list[str]], list[list[str]]]:
-    """Separate headers & body, drop spacer columns, and merge SEC-style '$', '(', ')' cells."""
+def _row_has_financial_data(row: list[str]) -> bool:
+    for cell in row[1:]:
+        if not cell:
+            continue
+        if _FINANCIAL_VALUE_CELL.match(cell):
+            return True
+    return False
+
+
+def _merge_sec_row_tokens(row: list[str]) -> list[str]:
+    """Merge SEC-style split tokens like '$', '(', '1,450', ')' -> '($1,450)' consistently."""
+    out = list(row)
+    n = len(out)
+    _PREFIXES = {"$", "€", "£", "₹", "¥", "(", "$(", "€(", "£(", "₹(", "¥(", "($", "(€", "(£", "(₹", "(¥"}
+    _CURRENCIES = {"$", "€", "£", "₹", "¥"}
+    i = 0
+    while i < n:
+        cur = out[i]
+        if cur in _PREFIXES:
+            j = i + 1
+            while j < n and out[j] == "":
+                j += 1
+            if j < n:
+                nxt = out[j]
+                if nxt in {"—", "–", "-"} and cur in _CURRENCIES:
+                    out[i] = ""
+                elif nxt == "(" and cur in _CURRENCIES:
+                    out[j] = f"({cur}"
+                    out[i] = ""
+                elif cur == "(" and nxt in _CURRENCIES:
+                    out[j] = f"({nxt}"
+                    out[i] = ""
+                elif cur in _CURRENCIES and nxt.startswith("("):
+                    out[j] = f"({cur}{nxt[1:]}"
+                    out[i] = ""
+                elif nxt in {"(", "—", "–", "-"} or re.match(r"^(?:[$€£₹¥]|\(?[\d,]+(?:\.\d+)?\)?)", nxt):
+                    if cur in {"$(", "€(", "£(", "₹(", "¥("}:
+                        out[j] = f"({cur[0]}{nxt}"
+                    else:
+                        out[j] = f"{cur}{nxt}"
+                    out[i] = ""
+        i += 1
+    # Attach standalone closing ')' or '%' or '(1)' footnote superscript backward onto previous value cell.
+    i = 1
+    while i < n:
+        cur = out[i]
+        if cur in {")", "%"} or re.match(r"^\(\d+\)$", cur):
+            j = i - 1
+            while j >= 0 and out[j] == "":
+                j -= 1
+            if j >= 0 and out[j]:
+                sep = " " if re.match(r"^\(\d+\)$", cur) else ""
+                out[j] = f"{out[j]}{sep}{cur}"
+                out[i] = ""
+        i += 1
+    return out
+
+
+def _compact_financial_grid(
+    grid: list[list[str]],
+    thead_rows: int = 0,
+    row_spans_meta: list[list[tuple[int, int, str]]] | None = None,
+    row_all_th: list[bool] | None = None,
+    row_is_subhdr: list[bool] | None = None,
+) -> tuple[list[str], list[tuple[list[str], bool]]]:
+    """Separate headers & body, drop spacer columns, propagate colspan headers, merge SEC tokens.
+
+    Returns (merged_headers, [(body_row, is_subheader), ...]).
+    """
     if not grid:
         return [], []
 
     width = len(grid[0])
-    # First drop columns completely empty across the entire table.
-    keep_cols = [c for c in range(width) if any(row[c] for row in grid)]
-    if not keep_cols:
-        return [], []
-    grid = [[row[c] for c in keep_cols] for row in grid]
-    width = len(keep_cols)
-
-    # Decide header row count.
+    # Decide header row count BEFORE dropping columns so colspan indices remain exact.
     if thead_rows > 0:
         h_count = min(thead_rows, len(grid))
     elif len(grid) == 1:
         h_count = 1
     else:
-        h_count = 1
-        if len(grid) >= 3:
-            r1 = grid[1]
-            r1_has_big_num = any(re.search(r"^\$?\(?[\d,]+\.\d+|^\$?\(?\d{1,3}(?:,\d{3})+", c) for c in r1[1:])
-            r1_has_hdr_cue = any(
-                re.search(r"\b(?:20\d{2}|19\d{2}|usd|eur|gbp|inr|millions|thousands|months|ended|jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)\b", c, re.I)
-                for c in r1
-            )
-            if not r1_has_big_num and r1_has_hdr_cue:
-                h_count = 2
+        h_count = 0
+        for r_idx in range(min(4, len(grid))):
+            row = grid[r_idx]
+            is_th = bool(row_all_th and row_all_th[r_idx])
+            has_data = _row_has_financial_data(row)
+            has_hdr_cue = any(_HEADER_TEXT_CUE.search(c) for c in row if c)
+            non_empty = [c for c in row if c]
+            # Stop at first data row containing real amounts (unless row is purely <th>).
+            if has_data and not is_th:
+                break
+            if r_idx == 0:
+                h_count = 1
+            elif is_th or (has_hdr_cue and not has_data) or (len(non_empty) == 1 and re.search(r"(?:20\d{2}|19\d{2}|ended|as\s+of|millions|thousands)", non_empty[0], re.I)):
+                h_count = r_idx + 1
+            else:
+                break
+        if h_count == 0:
+            h_count = 1
 
-    hdr_rows = [list(r) for r in grid[:h_count]]
-    body_rows = [list(r) for r in grid[h_count:]]
+    hdr_meta = (row_spans_meta or [[] for _ in grid])[:h_count]
+    raw_body = grid[h_count:]
+    subhdr_flags = (row_is_subhdr or [False] * len(grid))[h_count:]
 
-    # Merge standalone currency/paren cells in BODY rows (e.g. '$' + '6,412' -> '$6,412').
-    for row in body_rows:
-        i = 0
-        while i < width - 1:
-            cur = row[i]
-            nxt = row[i + 1]
-            if cur in {"$", "€", "£", "₹", "¥", "("} and nxt and not re.match(r"^[a-zA-Z]{2,}", nxt):
-                row[i] = ""
-                row[i + 1] = f"{cur}{nxt}"
-            i += 1
-        i = 1
-        while i < width:
-            if row[i] == ")" and row[i - 1]:
-                row[i - 1] = f"{row[i - 1]})"
-                row[i] = ""
-            i += 1
+    # Merge SEC-style split currency/paren/percent tokens in every body row.
+    merged_body = [_merge_sec_row_tokens(r) for r in raw_body]
 
-    # Collapse header rows into one label per column, shifting multi-colspan labels rightward
-    # onto the actual value column if the left column became empty in body_rows.
-    if body_rows:
-        body_has_val = [any(r[c] for r in body_rows) for c in range(width)]
-        for hrow in hdr_rows:
-            for c in range(width - 1):
-                if hrow[c] and not hrow[c + 1] and not body_has_val[c] and body_has_val[c + 1]:
-                    hrow[c + 1] = hrow[c]
-                    hrow[c] = ""
-
-    # Drop columns that have no data in body_rows (when body exists) and no surviving header text.
-    if body_rows:
-        keep_final = [c for c in range(width) if any(r[c] for r in body_rows)]
-        if not keep_final:
-            keep_final = [c for c in range(width) if any(r[c] for r in hdr_rows)]
+    # Identify surviving columns: any column with data in body rows, or (if no body) in headers.
+    if merged_body:
+        keep_cols = [c for c in range(width) if any(r[c] for r in merged_body)]
+        if not keep_cols:
+            keep_cols = [c for c in range(width) if any(grid[r][c] for r in range(h_count))]
     else:
-        keep_final = [c for c in range(width) if any(r[c] for r in hdr_rows)]
+        keep_cols = [c for c in range(width) if any(grid[r][c] for r in range(h_count))]
 
-    hdr_final = [[r[c] for c in keep_final] for r in hdr_rows]
-    body_final = [
-        [r[c] for c in keep_final]
-        for r in body_rows
-        if any(r[c] not in {"", "-", "—", "\u2014", "$"} or len(keep_final) == 1 for c in keep_final)
-    ]
-    return hdr_final, body_final
+    if not keep_cols:
+        return [], []
+
+    # Propagate header labels across EVERY surviving column inside each cell's [start_col, end_col) span!
+    headers: list[str] = []
+    for c in keep_cols:
+        parts: list[str] = []
+        for r_idx in range(h_count):
+            label = ""
+            spans_for_row = hdr_meta[r_idx] if r_idx < len(hdr_meta) else []
+            for sc, ec, text in spans_for_row:
+                if sc <= c < ec:
+                    label = text
+                    break
+            if not label and r_idx < len(grid):
+                label = grid[r_idx][c]
+            if label and label not in parts:
+                parts.append(label)
+        headers.append(" ".join(parts))
+
+    body_out: list[tuple[list[str], bool]] = []
+    for row, is_sub in zip(merged_body, subhdr_flags):
+        compact_row = [row[c] for c in keep_cols]
+        # Skip empty/punct-only spacer rows unless the table has only 1 column.
+        if not any(cell not in {"", "-", "—", "–", "\u2014", "$"} or len(keep_cols) == 1 for cell in compact_row):
+            continue
+        body_out.append((compact_row, is_sub))
+    return headers, body_out
 
 
 def _merge_header_rows(hdr_rows: list[list[str]]) -> list[str]:
@@ -1497,14 +2145,29 @@ def _merge_header_rows(hdr_rows: list[list[str]]) -> list[str]:
     return merged
 
 
-def _format_table_markdown(headers: list[str], rows: list[list[str]], *, prefix_lines: list[str], footnotes: list[str]) -> str:
-    """Format compact, token-efficient pipe table preserving exact cell values."""
+def _format_table_markdown(
+    headers: list[str],
+    rows: list[tuple[list[str], bool]] | list[list[str]],
+    *,
+    prefix_lines: list[str],
+    footnotes: list[str],
+) -> str:
+    """Format compact, lossless pipe table preserving exact cell values and category subheaders."""
     lines: list[str] = []
     lines.extend(prefix_lines)
     if headers:
         lines.append(" | ".join(h for h in headers))
         lines.append(" | ".join("---" for _ in headers))
-    for r in rows:
+    for item in rows:
+        if isinstance(item, tuple):
+            r, is_sub = item
+            if is_sub:
+                label = next((c for c in r if c), "")
+                if label:
+                    lines.append(f"**{label}**")
+                    continue
+        else:
+            r = item
         lines.append(" | ".join(r))
     if footnotes:
         lines.append("")
@@ -1529,6 +2192,54 @@ def _compact_heading_title(stack: list[tuple[int, str]], fallback: str) -> str:
     if len(stack) >= 2 and leaf.lower().strip(" .:") in _GENERIC_HEADINGS:
         return f"{stack[-2][1]} > {leaf}"
     return leaf
+
+
+def _extract_reply_block(node: Tag) -> tuple[str, str, str, str] | None:
+    """Extract (author, iso_date, badge, body_text) from a single DOM forum reply/comment card."""
+    if node.find("table") is not None or node.find(["h1", "h2", "h3", "h4", "h5", "h6"]) is not None:
+        return None
+    if node.select(_REPLY_ITEM_SEL):
+        return None
+    author_el = node.select_one("[itemprop='author'], .author, .username, .user, .poster, .reply-author, [data-author]")
+    author = clean_text(author_el.get_text(" ", strip=True)) if author_el else clean_text(str(node.get("data-author") or ""))
+    time_el = node.select_one("time[datetime], [itemprop='dateCreated'], [itemprop='datePublished'], time, .date, .timestamp")
+    iso_date = (
+        parse_iso_date(time_el.get("datetime") or time_el.get("content") or time_el.get_text(" ", strip=True)) or ""
+        if time_el
+        else ""
+    )
+    cls_id = f"{node.get('itemprop') or ''} {' '.join(node.get('class') or [])}".lower()
+    badge = "Accepted" if ("accepted" in cls_id or node.select_one(".accepted, .verified-answer, [data-accepted='true']")) else ""
+    body_el = node.select_one("[itemprop='text'], .reply-body, .comment-body, .post-body, .message-body, .content")
+    if body_el:
+        raw_body = body_el.get_text(" ", strip=True)
+    else:
+        raw_parts = []
+        for child in node.children:
+            if isinstance(child, Tag) and child in (author_el, time_el):
+                continue
+            if isinstance(child, Tag) and child.name in {"p", "blockquote", "pre", "ul", "ol", "div", "span"}:
+                t = child.get_text(" ", strip=True)
+                if t and t != author:
+                    raw_parts.append(t)
+            elif isinstance(child, NavigableString):
+                t = clean_text(str(child))
+                if t and t != author:
+                    raw_parts.append(t)
+        raw_body = " ".join(raw_parts)
+    if not clean_text(raw_body):
+        return None
+    return author, iso_date, badge, raw_body
+
+
+def _is_reply_card(tag: Tag) -> bool:
+    cls = {c.lower() for c in (tag.get("class") or [])}
+    if cls.intersection({"reply", "comment", "post-reply", "thread-reply", "forum-reply", "forum-post"}):
+        return True
+    if tag.has_attr("data-reply") or tag.has_attr("data-comment") or tag.has_attr("data-post-id"):
+        return True
+    ip = str(tag.get("itemprop") or "").lower()
+    return ip in {"comment", "acceptedanswer", "suggestedanswer"}
 
 
 def _node_is_user_content(tag: Tag) -> bool:
@@ -1590,11 +2301,18 @@ def _extract_chart_from_figure(fig: Tag, heading_ctx: str) -> tuple[str, str, li
                 lines.append(f"Description: {d}")
         if svg.get("aria-label"):
             lines.append(f"Label: {clean_text(str(svg.get('aria-label')))}")
-        text_labels = []
-        for tnode in svg.find_all("text"):
+        text_labels: list[str] = []
+        for tnode in svg.find_all(["text", "title", "desc"]):
+            if tnode.name in {"title", "desc"} and tnode.parent == svg:
+                continue
             val = clean_text(tnode.get_text(" ", strip=True))
             if val and val not in text_labels:
                 text_labels.append(val)
+        # Also read accessible aria-label values on SVG data elements (bars, slices, points).
+        for dnode in svg.find_all(["g", "rect", "circle", "path", "polygon"]):
+            al = clean_text(str(dnode.get("aria-label") or ""))
+            if al and al not in text_labels:
+                text_labels.append(al)
         if text_labels:
             lines.append("Labels/values: " + " | ".join(text_labels[:120]))
 
@@ -1606,6 +2324,9 @@ def _extract_chart_from_figure(fig: Tag, heading_ctx: str) -> tuple[str, str, li
     if has_canvas and not lines:
         lines.append("Canvas chart detected; underlying values were not exposed in static DOM.")
         partial = True
+    elif not lines:
+        # Empty placeholder container (e.g., <div id="wind-chart" data-values="..."> handled as embedded JSON).
+        return None
     elif not any(re.search(r"\d", ln) for ln in lines):
         partial = True
 
@@ -1615,8 +2336,17 @@ def _extract_chart_from_figure(fig: Tag, heading_ctx: str) -> tuple[str, str, li
         )
 
     title = title_candidates[0] if title_candidates else (img_alt or "Chart")
-    body = "\n".join(lines) if lines else f"Chart: {title}"
-    sanitized, q_cnt, qt_cnt = sanitize_block(body, context_text=heading_ctx)
+    raw_lines = lines if lines else [f"Chart: {title}"]
+    safe_lines: list[str] = []
+    q_cnt = 0
+    qt_cnt = 0
+    for ln in raw_lines:
+        sln, qc, qtc = sanitize_block(ln, context_text=heading_ctx)
+        if sln:
+            safe_lines.append(sln)
+        q_cnt += qc
+        qt_cnt += qtc
+    sanitized = "\n".join(safe_lines)
     if q_cnt:
         warnings.append(make_warning("injection", f"Quarantined {q_cnt} untrusted directive(s) in chart metadata."))
     if qt_cnt:
@@ -1648,11 +2378,88 @@ def _assign_stable_id(
     return candidate
 
 
+def _split_oversized_line(line: str, max_tokens: int) -> list[str]:
+    """Split a single oversized paragraph or list item at natural boundaries (sentences/clauses/words)."""
+    if estimate_tokens(line) <= max_tokens:
+        return [line]
+
+    # Prefer newlines first, then quote-aware sentence boundaries.
+    segments: list[str] = []
+    for para in line.split("\n"):
+        para = para.strip()
+        if not para:
+            continue
+        if estimate_tokens(para) <= max_tokens:
+            segments.append(para)
+        else:
+            segments.extend(_split_sentences_quote_aware(para))
+
+    out: list[str] = []
+    cur: list[str] = []
+    cur_tok = 0
+
+    def _flush():
+        nonlocal cur, cur_tok
+        if cur:
+            out.append(" ".join(cur))
+            cur = []
+            cur_tok = 0
+
+    for seg in segments:
+        st = estimate_tokens(seg)
+        if st > max_tokens:
+            _flush()
+            # Fall back to semicolon / comma clause boundaries before hard word slicing.
+            clauses = re.split(r"(?<=[;,])\s+", seg)
+            c_buf: list[str] = []
+            c_tok = 0
+            for cl in clauses:
+                ct = estimate_tokens(cl)
+                if ct > max_tokens:
+                    if c_buf:
+                        out.append(" ".join(c_buf))
+                        c_buf = []
+                        c_tok = 0
+                    words = cl.split()
+                    w_buf: list[str] = []
+                    w_tok = 0
+                    for w in words:
+                        wt = estimate_tokens(w) + 1
+                        if w_buf and w_tok + wt > max_tokens:
+                            out.append(" ".join(w_buf))
+                            w_buf = [w]
+                            w_tok = wt
+                        else:
+                            w_buf.append(w)
+                            w_tok += wt
+                    if w_buf:
+                        out.append(" ".join(w_buf))
+                elif c_buf and c_tok + ct > max_tokens:
+                    out.append(" ".join(c_buf))
+                    c_buf = [cl]
+                    c_tok = ct
+                else:
+                    c_buf.append(cl)
+                    c_tok += ct
+            if c_buf:
+                out.append(" ".join(c_buf))
+            continue
+        if cur and cur_tok + st > max_tokens:
+            _flush()
+        cur.append(seg)
+        cur_tok += st
+    _flush()
+    return out or [line]
+
+
 def _split_long_lines(lines: list[str], max_tokens: int) -> list[list[str]]:
+    expanded: list[str] = []
+    for line in lines:
+        expanded.extend(_split_oversized_line(line, max_tokens))
     chunks: list[list[str]] = []
     cur: list[str] = []
     cur_tokens = 0
-    for line in lines:
+    for line in expanded:
         lt = estimate_tokens(line)
         if cur and cur_tokens + lt > max_tokens:
             chunks.append(cur)
@@ -1666,15 +2473,22 @@ def _split_long_lines(lines: list[str], max_tokens: int) -> list[list[str]]:
     return chunks
 
 
-def extract_document_from_html(html: str, url: str) -> ParsedDocument:
-    """Parse HTML into structured, sanitized, stably addressed slices."""
-    raw_soup = BeautifulSoup(html, "lxml")
+def extract_document_from_html(
+    html: str,
+    url: str,
+    *,
+    pre_soup: BeautifulSoup | None = None,
+    pre_ld: tuple[str | None, list[dict[str, str]]] | None = None,
+    pre_next: list[dict[str, str]] | None = None,
+) -> ParsedDocument:
+    """Parse HTML into structured, sanitized, stably addressed slices (single-pass when pre_soup supplied)."""
+    raw_soup = pre_soup if pre_soup is not None else BeautifulSoup(html, "lxml")
 
     # Extract embedded metadata and structured JSON before stripping <script> tags.
-    ld_date, ld_comments = _extract_ld_json(raw_soup)
+    ld_date, ld_comments = pre_ld if pre_ld is not None else _extract_ld_json(raw_soup)
     embedded_charts = _extract_embedded_charts(raw_soup)
-    next_items = _extract_next_data_text(raw_soup)
-    is_login = _looks_like_login_wall(html)
+    next_items = pre_next if pre_next is not None else _extract_next_data_text(raw_soup)
+    is_login = _looks_like_login_wall(html, soup=raw_soup)
 
     saw_hidden_injection = _strip_hidden_and_chrome(raw_soup)
     doc_warnings: list[dict[str, str]] = []
@@ -1709,6 +2523,7 @@ def extract_document_from_html(html: str, url: str) -> ParsedDocument:
 
     slices: list[SliceData] = []
     used_ids: set[str] = set()
+    seen_prose_sigs: set[str] = set()
     heading_stack: list[tuple[int, str]] = []
     pending_lines: list[str] = []
     pending_unit_hint: str = ""
@@ -1794,10 +2609,12 @@ def extract_document_from_html(html: str, url: str) -> ParsedDocument:
         notes: list[str] = []
         sib = table.find_next_sibling()
         steps = 0
-        while sib is not None and steps < 3:
-            if isinstance(sib, Tag) and sib.name in {"p", "div", "small"}:
+        while sib is not None and steps < 6:
+            if isinstance(sib, Tag) and sib.name in {"p", "div", "small", "footer"}:
+                cls_id = f"{sib.get('id') or ''} {' '.join(sib.get('class') or [])}"
                 txt = clean_text(sib.get_text(" ", strip=True))
-                if txt and len(txt) <= 320 and _FOOTNOTE_CUE.match(txt):
+                is_fn_node = bool(re.search(r"\b(?:footnote|table-note|source|caption-note)\b", cls_id, re.I))
+                if txt and len(txt) <= 420 and (_FOOTNOTE_CUE.match(txt) or is_fn_node):
                     notes.append(txt)
                     sib.attrs["data-ts-consumed"] = "1"
                     sib = sib.find_next_sibling()
@@ -1813,15 +2630,21 @@ def extract_document_from_html(html: str, url: str) -> ParsedDocument:
         # Skip layout tables containing nested tables unless they hold substantive cells.
         if table.find("table") is not None:
             return
-        raw_grid, thead_count = _table_to_grid(table)
-        hdr_rows, body_rows = _compact_financial_grid(raw_grid, thead_count)
-        if not hdr_rows and not body_rows:
+        raw_grid, thead_count, row_spans_meta, row_all_th, tfoot_notes, row_is_subhdr = _table_to_grid(table)
+        headers, body_entries = _compact_financial_grid(
+            raw_grid,
+            thead_count,
+            row_spans_meta=row_spans_meta,
+            row_all_th=row_all_th,
+            row_is_subhdr=row_is_subhdr,
+        )
+        if not headers and not body_entries:
             return
         # Require either >=2 total rows or >=2 columns so 1-cell layout boxes become prose.
-        total_rows = len(hdr_rows) + len(body_rows)
-        width = len(hdr_rows[0]) if hdr_rows else len(body_rows[0])
+        total_rows = (1 if headers else 0) + len(body_entries)
+        width = len(headers) if headers else len(body_entries[0][0])
         if total_rows == 1 and width == 1:
-            cell_val = hdr_rows[0][0] if hdr_rows else body_rows[0][0]
+            cell_val = headers[0] if headers else body_entries[0][0][0]
             txt, q_c, qt_c = sanitize_block(cell_val, context_text=_heading_path_str(heading_stack))
             if txt:
                 pending_lines.append(txt)
@@ -1839,7 +2662,6 @@ def extract_document_from_html(html: str, url: str) -> ParsedDocument:
         if title_inj:
             t_warnings.append(make_warning("injection", "Quarantined directive text in table caption."))
 
-        headers = _merge_header_rows(hdr_rows)
         q_total = 0
         qt_total = 0
         safe_headers: list[str] = []
@@ -1849,21 +2671,21 @@ def extract_document_from_html(html: str, url: str) -> ParsedDocument:
             q_total += qc
             qt_total += qtc
 
-        safe_rows: list[list[str]] = []
-        for row in body_rows:
+        safe_entries: list[tuple[list[str], bool]] = []
+        for row, is_sub in body_entries:
             srow: list[str] = []
             for cell in row:
                 sc, qc, qtc = sanitize_block(cell, in_user_content=in_user, context_text=table_title)
                 srow.append(sc)
                 q_total += qc
                 qt_total += qtc
-            safe_rows.append(srow)
+            safe_entries.append((srow, is_sub))
 
-        footnotes_raw = _collect_footnotes_after(table)
+        footnotes_raw = tfoot_notes + _collect_footnotes_after(table)
         safe_footnotes: list[str] = []
         for fn in footnotes_raw:
             sfn, qc, qtc = sanitize_block(fn, in_user_content=in_user, context_text=table_title)
-            if sfn:
+            if sfn and sfn not in safe_footnotes:
                 safe_footnotes.append(sfn)
             q_total += qc
             qt_total += qtc
@@ -1876,39 +2698,46 @@ def extract_document_from_html(html: str, url: str) -> ParsedDocument:
         prefix_lines = [f"### {table_title}"]
         if in_user:
             prefix_lines.append("[Provenance: user-submitted content]")
-        if pending_unit_hint and not caption:
-            prefix_lines.append(pending_unit_hint)
-        elif pending_unit_hint and pending_unit_hint.lower() not in caption.lower():
+        if pending_unit_hint and (not caption or pending_unit_hint.lower() not in caption.lower()):
             prefix_lines.append(pending_unit_hint)
         pending_unit_hint = ""
 
-        # Split large tables into self-contained row chunks repeating headers & units.
-        row_chunks: list[list[list[str]]] = []
-        if not safe_rows:
-            row_chunks = [[]]
+        # Split large tables into self-contained row chunks repeating headers, units & active subheader.
+        row_chunks: list[tuple[list[tuple[list[str], bool]], str]] = []
+        if not safe_entries:
+            row_chunks = [([], "")]
         else:
-            cur_chunk: list[list[str]] = []
+            cur_chunk: list[tuple[list[str], bool]] = []
             cur_tok = estimate_tokens(" | ".join(safe_headers))
-            for r in safe_rows:
+            active_sub = ""
+            chunk_leading_sub = ""
+            for entry in safe_entries:
+                r, is_sub = entry
                 rt = estimate_tokens(" | ".join(r))
                 if cur_chunk and (len(cur_chunk) >= MAX_TABLE_ROWS_PER_SLICE or cur_tok + rt > MAX_TABLE_TOKENS_PER_SLICE):
-                    row_chunks.append(cur_chunk)
-                    cur_chunk = [r]
+                    row_chunks.append((cur_chunk, chunk_leading_sub))
+                    cur_chunk = [entry]
+                    chunk_leading_sub = "" if is_sub else active_sub
                     cur_tok = estimate_tokens(" | ".join(safe_headers)) + rt
                 else:
-                    cur_chunk.append(r)
+                    cur_chunk.append(entry)
                     cur_tok += rt
+                if is_sub:
+                    active_sub = next((c for c in r if c), "")
             if cur_chunk:
-                row_chunks.append(cur_chunk)
+                row_chunks.append((cur_chunk, chunk_leading_sub))
 
         anchor = table.get("id") or ""
-        fp = " ".join(safe_headers) + " " + (" ".join(safe_rows[0]) if safe_rows else "")
-        for idx, rchunk in enumerate(row_chunks, start=1):
+        fp = " ".join(safe_headers) + " " + (" ".join(safe_entries[0][0]) if safe_entries else "")
+        for idx, (rchunk, leading_sub) in enumerate(row_chunks, start=1):
             is_last = idx == len(row_chunks)
+            chunk_prefix = list(prefix_lines)
+            if leading_sub:
+                chunk_prefix.append(f"**{leading_sub} (continued)**")
             md = _format_table_markdown(
                 safe_headers,
                 rchunk,
-                prefix_lines=prefix_lines,
+                prefix_lines=chunk_prefix,
                 footnotes=safe_footnotes if is_last else [],
             )
             if len(row_chunks) > 1:
@@ -1998,7 +2827,27 @@ def extract_document_from_html(html: str, url: str) -> ParsedDocument:
                     continue
 
             # Separate prose only at the outermost user-content container boundary.
-            if name in {"section", "div", "article"}:
+            if name in {"section", "div", "article", "li"}:
+                if name != "li" and _is_reply_card(child):
+                    rinfo = _extract_reply_block(child)
+                    if rinfo is not None:
+                        author, iso_date, badge, raw_body = rinfo
+                        in_quote = child.find(["blockquote", "q", "code"]) is not None
+                        txt, qc, qtc = sanitize_block(
+                            raw_body,
+                            in_quote_tag=in_quote,
+                            in_user_content=True,
+                            context_text=_heading_path_str(heading_stack),
+                        )
+                        if txt:
+                            pending_user_content = True
+                            meta = " ".join(p for p in (author, f"({iso_date})" if iso_date else "", f"[{badge}]" if badge else "") if p)
+                            pending_lines.append(f"{meta}: {txt}" if meta else txt)
+                            pending_quarantined += qc
+                            pending_quoted += qtc
+                        continue
+                if name == "li":
+                    continue
                 ident = f"{child.get('id') or ''} {' '.join(child.get('class') or [])}"
                 parent_is_user = isinstance(child.parent, Tag) and _node_is_user_content(child.parent)
                 outer_user_container = bool(_USER_CONTENT_HINTS.search(ident)) and not parent_is_user
@@ -2040,6 +2889,12 @@ def extract_document_from_html(html: str, url: str) -> ParsedDocument:
                         pending_quoted += qtc
                         continue
                     prefix_md = "> " if name == "blockquote" and not txt.startswith("[Quoted") else ""
+                    # Deduplicate exact repeated boilerplate prose (>= 55 chars) outside user replies/quotes.
+                    if not in_user and not in_quote and len(txt) >= 55 and "[quarantined" not in txt:
+                        psig = hashlib.sha256(txt.lower().encode("utf-8")).hexdigest()[:16]
+                        if psig in seen_prose_sigs:
+                            continue
+                        seen_prose_sigs.add(psig)
                     pending_lines.append(f"{prefix_md}{txt}")
                     pending_quarantined += qc
                     pending_quoted += qtc
@@ -2104,7 +2959,16 @@ def extract_document_from_html(html: str, url: str) -> ParsedDocument:
     # Append embedded chart JSON configs if not already extracted.
     for ctitle, cbody in embedded_charts:
         ctitle_safe, _ = _sanitize_title(ctitle)
-        sanitized, qc, qtc = sanitize_block(cbody, context_text=ctitle_safe)
+        safe_clines: list[str] = []
+        qc = 0
+        qtc = 0
+        for ln in cbody.splitlines():
+            sln, lqc, lqtc = sanitize_block(ln, context_text=ctitle_safe)
+            if sln:
+                safe_clines.append(sln)
+            qc += lqc
+            qtc += lqtc
+        sanitized = "\n".join(safe_clines)
         warns = []
         if qc:
             warns.append(make_warning("injection", f"Quarantined {qc} untrusted directive(s) in embedded chart data."))
@@ -2137,8 +3001,9 @@ def extract_document_from_html(html: str, url: str) -> ParsedDocument:
         for idx, item in enumerate(missing_ld, start=1):
             txt, qc, qtc = sanitize_block(item["text"], in_user_content=True, context_text="Discussion replies")
             if txt:
+                badge = f" [{item['badge']}]" if item.get("badge") else ""
                 meta = " ".join(p for p in (f"Reply {idx}", item["author"], f"({item['date']})" if item["date"] else "") if p)
-                lines.append(f"{meta}: {txt}")
+                lines.append(f"{meta}{badge}: {txt}")
                 qc_all += qc
                 qt_all += qtc
         if lines:
@@ -2257,9 +3122,20 @@ def extract_document_from_pdf(data: bytes, url: str) -> ParsedDocument:
     empty_pages = 0
     for idx, page in enumerate(reader.pages[:300], start=1):
         try:
-            raw = page.extract_text() or ""
+            raw_plain = page.extract_text() or ""
         except Exception:
-            raw = ""
+            raw_plain = ""
+        raw = raw_plain
+        # Use layout-preserving extraction on tabular pages with aligned numeric columns.
+        if re.search(r"(?:[$€£₹¥]|\d{1,3}(?:,\d{3})+|\d+\.\d+)", raw_plain):
+            try:
+                raw_layout = page.extract_text(extraction_mode="layout") or ""
+                layout_lines = [ln.rstrip() for ln in raw_layout.splitlines() if ln.strip()]
+                multi_col_rows = sum(1 for ln in layout_lines if len(re.split(r"\s{3,}", ln.strip())) >= 3)
+                if multi_col_rows >= 3:
+                    raw = "\n".join(re.sub(r"\s{3,}", " | ", ln.strip()) for ln in layout_lines)
+            except Exception:
+                raw = raw_plain
         cleaned = clean_preserve_newlines(raw)
         if not cleaned:
             empty_pages += 1
@@ -2397,9 +3273,74 @@ def _load_document(
     if cached is not None:
         return cached
 
+    # Single-flight coalescing so concurrent /inspect + /open calls share one fetch/render.
+    leader = False
+    with _IN_FLIGHT_LOCK:
+        cached_now = _cache_get(cache_key)
+        if cached_now is not None:
+            return cached_now
+        entry = _IN_FLIGHT.get(cache_key)
+        if entry is None:
+            event = threading.Event()
+            box: list[ParsedDocument | BaseException] = []
+            _IN_FLIGHT[cache_key] = (event, box)
+            leader = True
+    if not leader:
+        event, box = entry  # type: ignore[misc]
+        event.wait(timeout=CALL_BUDGET_SECONDS)
+        if box:
+            outcome = box[0]
+            if isinstance(outcome, BaseException):
+                raise outcome
+            return outcome
+        cached = _cache_get(cache_key)
+        if cached is not None:
+            return cached
+
+    deadline = time.monotonic() + CALL_BUDGET_SECONDS
     try:
-        final_url, status, ctype, charset, body, used_login = _run_async(
-            _fetch_http(target_url, account=account, allow_private=allow_private)
+        doc = _fetch_and_parse_document(
+            target_url,
+            canonical,
+            cache_key,
+            account=account,
+            allow_private=allow_private,
+            enable_browser=enable_browser,
+            deadline=deadline,
+        )
+        if leader:
+            with _IN_FLIGHT_LOCK:
+                _, box = _IN_FLIGHT[cache_key]
+                box.append(doc)
+        return doc
+    except BaseException as exc:
+        if leader:
+            with _IN_FLIGHT_LOCK:
+                _, box = _IN_FLIGHT[cache_key]
+                box.append(exc)
+        raise
+    finally:
+        if leader:
+            with _IN_FLIGHT_LOCK:
+                ev, _ = _IN_FLIGHT.pop(cache_key, (None, None))
+            if ev is not None:
+                ev.set()
+
+
+def _fetch_and_parse_document(
+    target_url: URL,
+    canonical: str,
+    cache_key: tuple[str, str],
+    *,
+    account: dict[str, str] | None,
+    allow_private: bool,
+    enable_browser: bool,
+    deadline: float,
+) -> ParsedDocument:
+    try:
+        http_budget = max(3.0, min(HTTP_TIMEOUT_SECONDS, deadline - time.monotonic() - 1.5))
+        final_url, status, ctype, charset, body, used_login, session_cookie = _run_async(
+            _fetch_http(target_url, account=account, allow_private=allow_private, timeout_seconds=http_budget)
         )
     except ExtractError:
         raise
@@ -2420,6 +3361,27 @@ def _load_document(
     if status >= 400 and _looks_like_bot_challenge(status, raw_text):
         raise ExtractError("blocked", "Page is protected by an access or bot challenge.")
     if status == 401 or (status == 403 and _looks_like_login_wall(raw_text)):
+        remaining_ms = int((deadline - time.monotonic() - 1.5) * 1000)
+        if (
+            enable_browser
+            and remaining_ms >= 3000
+            and account
+            and account.get("username")
+            and account.get("password")
+            and account.get("login_url")
+            and _origin_matches_login(target_url, account, allow_private=allow_private)
+        ):
+            spa_res = _login_and_render_with_playwright(
+                target_url,
+                account=account,
+                allow_private=allow_private,
+                timeout_ms=remaining_ms,
+            )
+            if spa_res is not None:
+                _, rendered_html = spa_res
+                doc = extract_document_from_html(rendered_html, canonical)
+                _cache_put(cache_key, doc)
+                return doc
         doc = ParsedDocument(
             url=canonical,
             page_title="Authentication required",
@@ -2476,29 +3438,83 @@ def _load_document(
     if _looks_like_bot_challenge(status, raw_text):
         raise ExtractError("blocked", "Page is protected by an access or bot challenge.")
 
-    # Parse static HTML first.
-    doc = extract_document_from_html(raw_text, canonical)
+    # Apollo single-pass HTML parse: inspect structured hydration & dynamic need BEFORE mutating DOM.
+    raw_soup = BeautifulSoup(raw_text, "lxml")
+    ld_date, ld_comments = _extract_ld_json(raw_soup)
+    next_items = _extract_next_data_text(raw_soup)
+    is_login_static = _looks_like_login_wall(raw_text, soup=raw_soup)
+    structured_reply_count = len(ld_comments) + len(next_items)
+    needs_browser = (
+        enable_browser
+        and not is_login_static
+        and _needs_browser_render(raw_text, soup=raw_soup, structured_reply_count=structured_reply_count)
+    )
 
-    # Render dynamic JS shell / missing forum replies with Playwright when needed.
-    if enable_browser and not doc.is_login_wall and _needs_browser_render(raw_text):
-        rendered = _render_with_playwright(
-            final_url,
-            account=account if not used_login and final_url.origin() == target_url.origin() else None,
+    doc = extract_document_from_html(
+        raw_text,
+        canonical,
+        pre_soup=raw_soup,
+        pre_ld=(ld_date, ld_comments),
+        pre_next=next_items,
+    )
+
+    # If static HTML shows a JS login wall and authorized credentials are supplied, try browser login.
+    remaining_ms = int((deadline - time.monotonic() - 1.5) * 1000)
+    if (
+        enable_browser
+        and doc.is_login_wall
+        and remaining_ms >= 3000
+        and account
+        and account.get("username")
+        and account.get("password")
+        and account.get("login_url")
+        and _origin_matches_login(target_url, account, allow_private=allow_private)
+    ):
+        spa_res = _login_and_render_with_playwright(
+            target_url,
+            account=account,
             allow_private=allow_private,
+            timeout_ms=remaining_ms,
         )
-        if rendered is not None:
-            _, rendered_html = rendered
+        if spa_res is not None:
+            _, rendered_html = spa_res
             rendered_doc = extract_document_from_html(rendered_html, canonical)
-            # Keep whichever DOM has richer extracted content.
-            if sum(s.tokens for s in rendered_doc.slices) >= sum(s.tokens for s in doc.slices):
+            if not rendered_doc.is_login_wall and rendered_doc.slices:
                 doc = rendered_doc
+
+    # Bounded Playwright fallback only when static HTML + structured data actually need rendering.
+    if needs_browser and not doc.is_login_wall:
+        remaining_ms = int((deadline - time.monotonic() - 1.5) * 1000)
+        if remaining_ms >= 2500:
+            rendered = _render_with_playwright(
+                final_url,
+                account=account if not used_login and final_url.origin() == target_url.origin() else None,
+                allow_private=allow_private,
+                session_cookie=session_cookie if used_login and final_url.origin() == target_url.origin() else "",
+                timeout_ms=remaining_ms,
+            )
+            if rendered is not None:
+                _, rendered_html = rendered
+                rendered_doc = extract_document_from_html(rendered_html, canonical)
+                if sum(s.tokens for s in rendered_doc.slices) >= sum(s.tokens for s in doc.slices):
+                    doc = rendered_doc
+            else:
+                doc.warnings = dedupe_warnings(
+                    doc.warnings
+                    + [
+                        make_warning(
+                            "partial",
+                            "Page appears to require JavaScript rendering, and headless browser rendering is unavailable.",
+                        )
+                    ]
+                )
         else:
             doc.warnings = dedupe_warnings(
                 doc.warnings
                 + [
                     make_warning(
                         "partial",
-                        "Page appears to require JavaScript rendering, and headless browser rendering is unavailable.",
+                        "Skipped dynamic browser rendering to stay within the request time limit.",
                     )
                 ]
             )
