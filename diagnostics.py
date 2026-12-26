@@ -38,10 +38,73 @@ def selection(ranked, outline):
     )
 
 
+_ALLOWED_REASONS = frozenset({
+    "ok",
+    "empty",
+    "timeout",
+    "transport_error",
+    "access_denied",
+    "rate_limited",
+    "overloaded",
+    "blocked",
+    "not_found",
+    "unsupported",
+    "internal",
+    "other",
+})
+
+
 def retrieval(candidates, attempted, fetched):
     metrics = _current.get()
     if metrics is not None:
         metrics.update(candidates=candidates, attempted=attempted, fetched=fetched)
+
+
+def search_outcome(
+    *,
+    reason: str,
+    providers_attempted: int = 0,
+    providers_succeeded: int = 0,
+    providers_failed: int = 0,
+    cooldown_skips: int = 0,
+    partial: bool = False,
+    fallback_used: bool = False,
+    active_workers: int = 0,
+    queued_workers: int = 0,
+):
+    """Record strictly allowlisted search execution telemetry without raw queries or URLs."""
+    metrics = _current.get()
+    if metrics is None:
+        return
+    safe_reason = reason if reason in _ALLOWED_REASONS else "other"
+    metrics.update(
+        reason=safe_reason,
+        providers_attempted=int(max(0, providers_attempted)),
+        providers_succeeded=int(max(0, providers_succeeded)),
+        providers_failed=int(max(0, providers_failed)),
+        cooldown_skips=int(max(0, cooldown_skips)),
+        partial=bool(partial),
+        fallback_used=bool(fallback_used),
+        active_workers=int(max(0, active_workers)),
+        queued_workers=int(max(0, queued_workers)),
+    )
+
+
+def _infer_reason(code, message: str, count: int) -> str:
+    lowered = message.lower()
+    if "timed out" in lowered or code == "timeout":
+        return "timeout"
+    if "rate-limited" in lowered or "rate limit" in lowered:
+        return "rate_limited"
+    if "access denied" in lowered or "access to the requested page was denied" in lowered:
+        return "access_denied"
+    if "capacity" in lowered:
+        return "overloaded"
+    if "transport failure" in lowered or "could not fetch" in lowered:
+        return "transport_error"
+    if code in _ALLOWED_REASONS:
+        return code
+    return "ok" if count else "empty"
 
 
 def _write(path, metrics, payload, body):
@@ -50,20 +113,26 @@ def _write(path, metrics, payload, body):
     result = json.loads(body)
     error = result.get("error", {})
     code = error.get("code")
+    message = error.get("message", "")
     if code not in {"unsupported", "blocked", "not_found", "internal", None}:
         code = "other"
-    if "timed out" in error.get("message", "").lower():
+    if "timed out" in message.lower():
         code = "timeout"
     hits = result.get("results", [])
+    count = len(hits or result.get("outline", [])) or int(bool(result.get("content")))
+    reason = metrics.get("reason")
+    if reason not in _ALLOWED_REASONS or (code is not None and reason in {"ok", "empty"}):
+        reason = _infer_reason(code, message, count)
     metrics.update(
         url=_tag(payload.get("url") or (payload.get("source") or {}).get("search_url")),
         query=_tag(payload.get("query")),
         opened=_tag(payload.get("slice_id")),
         results=[_tag(hit["url"]) for hit in hits],
-        count=len(hits or result.get("outline", [])) or int(bool(result.get("content"))),
+        count=count,
         tokens=estimate_tokens(body.decode()),
         bytes=len(body),
         error=code,
+        reason=reason,
         warnings=[w["code"] for w in result.get("warnings", [])
                   if w["code"] in {"partial", "injection", "outdated", "login_required", "not_found"}],
     )

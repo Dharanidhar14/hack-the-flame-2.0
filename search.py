@@ -1,13 +1,19 @@
 """Discover public sources and return compact, evidence-grounded agent-search/1 results."""
 
 import asyncio
+import html as html_mod
+import io
 import ipaddress
 import json
+import os
 import re
 import socket
+import ssl
+import threading
 import time
 import unicodedata
-from dataclasses import dataclass
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass, field
 from datetime import date, datetime, timezone
 from functools import lru_cache
 from itertools import zip_longest
@@ -19,14 +25,300 @@ from extract import _has_injection
 from bs4 import BeautifulSoup
 from dateutil.parser import parse
 from ddgs import DDGS
-from ddgs.exceptions import DDGSException
+from ddgs.exceptions import DDGSException, RatelimitException, TimeoutException
 from yarl import URL
 
 
+# Bounded public search execution & download limits (leaves headroom inside 18s server deadline).
+SEARCH_MAX_WORKERS = 4
+SEARCH_MAX_QUEUED = 4
+FIND_TOTAL_BUDGET_SECONDS = 15.5
+DISCOVERY_BUDGET_SECONDS = 8.0
+INITIAL_SEARCH_TIMEOUT_SECONDS = 6.0
+MIN_FALLBACK_SECONDS = 2.0
+PROVIDER_CALL_TIMEOUT_SECONDS = 3.0
+COOLDOWN_TRANSIENT_SECONDS = 8.0
+COOLDOWN_RATELIMIT_SECONDS = 30.0
+COOLDOWN_TRANSIENT_THRESHOLD = 2
+DOWNLOAD_TIMEOUT_SECONDS = 5.0
+PDF_DOWNLOAD_TIMEOUT_SECONDS = 8.0
+MAX_HTML_PREVIEW_BYTES = 2_000_000
+MAX_PDF_BYTES = 8_000_000
+MAX_PDF_PAGES = 120
+DEFAULT_USER_AGENT = "TrustSearch/1.0 (+agent-search/1)"
+
+# Available ddgs 9.x text backends (note: 'bing' is absent in ddgs 9.16.1).
+PROVIDER_BATCHES = (
+    "yahoo,duckduckgo,brave",
+    "mojeek,startpage,wikipedia",
+)
+
+_FUTURE_DATE_LABEL = re.compile(
+    r"\b(?:effective(?:\s+date)?|expires?|expiration|end\s+of\s+life|eol|"
+    r"final\s+release|sunset|retir(?:es?|ing)|due(?:\s+date)?|valid\s+until|"
+    r"scheduled(?:\s+for)?|deadline|maturity|review\s+by|next\s+review)\b",
+    re.I,
+)
+_LINK_HUB_PATH = re.compile(
+    r"/(?:download-center|downloads?|sitemap|index\.html?|hub|resources|archives?)/?$",
+    re.I,
+)
+_DOMAIN_TOKEN = re.compile(
+    r"\b(?:[a-z0-9-]+\.)+(?:com|org|net|gov|edu|io|dev|uk|int|ai)\b",
+    re.I,
+)
+_SECTION_REF = re.compile(
+    r"\b(?:section|sec\.?|chapter|appendix|part)\s+\d+(?:\.\d+)*\b",
+    re.I,
+)
+_RELAX_DROP = frozenset({
+    "table", "dates", "date", "exact", "compare", "quote", "list", "show",
+    "please", "per", "give", "doc", "devel",
+})
+
+
 class SearchError(Exception):
-    def __init__(self, code: str, message: str):
+    def __init__(self, code: str, message: str, *, reason: str | None = None):
         super().__init__(message)
         self.code = code
+        self.reason = reason or code
+
+
+class _AccessDeniedError(Exception):
+    def __init__(self, status: int):
+        super().__init__(f"Access denied (HTTP {status}).")
+        self.status = status
+
+
+@dataclass
+class _ProviderReport:
+    attempted: int = 0
+    succeeded: int = 0
+    failed: int = 0
+    clean_empty: int = 0
+    cooldown_skips: int = 0
+    errors: list[str] = field(default_factory=list)
+
+
+class _BoundedSearchExecutor:
+    """Dedicated executor whose capacity is released only when the worker actually exits."""
+
+    def __init__(self, max_workers: int, max_queued: int):
+        self._max_workers = max_workers
+        self._max_queued = max_queued
+        self._lock = threading.Lock()
+        self._active = 0
+        self._queued = 0
+        self._executor = ThreadPoolExecutor(
+            max_workers=max_workers,
+            thread_name_prefix="trustsearch-search",
+        )
+
+    def snapshot(self) -> tuple[int, int]:
+        with self._lock:
+            return self._active, self._queued
+
+    def reset_for_tests(self, max_workers: int | None = None, max_queued: int | None = None) -> None:
+        with self._lock:
+            if max_workers is not None:
+                self._max_workers = max_workers
+                self._executor.shutdown(wait=False, cancel_futures=True)
+                self._executor = ThreadPoolExecutor(
+                    max_workers=max_workers,
+                    thread_name_prefix="trustsearch-search",
+                )
+                self._active = 0
+                self._queued = 0
+            if max_queued is not None:
+                self._max_queued = max_queued
+
+    async def run(self, fn, *args, deadline: float, report: _ProviderReport | None = None):
+        timeout = deadline - time.monotonic()
+        if timeout <= 0:
+            raise SearchError("blocked", "Public search providers timed out.", reason="timeout")
+
+        with self._lock:
+            if self._active + self._queued >= self._max_workers + self._max_queued:
+                raise SearchError(
+                    "blocked",
+                    "Public search capacity is temporarily exhausted.",
+                    reason="overloaded",
+                )
+            self._queued += 1
+
+        cancel_event = threading.Event()
+
+        def _worker():
+            started = False
+            with self._lock:
+                if cancel_event.is_set():
+                    self._queued -= 1
+                    return None
+                self._queued -= 1
+                self._active += 1
+                started = True
+            _CALL_STATE.deadline = deadline
+            _CALL_STATE.cancelled = cancel_event
+            _CALL_STATE.report = report
+            try:
+                return fn(*args)
+            finally:
+                _CALL_STATE.deadline = None
+                _CALL_STATE.cancelled = None
+                _CALL_STATE.report = None
+                if started:
+                    with self._lock:
+                        self._active -= 1
+
+        try:
+            future = self._executor.submit(_worker)
+        except Exception:
+            with self._lock:
+                self._queued -= 1
+            raise
+
+        def _consume_exception(f):
+            if not f.cancelled():
+                f.exception()
+
+        future.add_done_callback(_consume_exception)
+        wrapped = asyncio.wrap_future(future)
+        wrapped.add_done_callback(_consume_exception)
+
+        try:
+            done, _ = await asyncio.wait({wrapped}, timeout=timeout)
+        except asyncio.CancelledError:
+            cancel_event.set()
+            if future.cancel():
+                with self._lock:
+                    self._queued -= 1
+            raise
+
+        if wrapped not in done:
+            cancel_event.set()
+            if future.cancel():
+                with self._lock:
+                    self._queued -= 1
+            raise SearchError("blocked", "Public search providers timed out.", reason="timeout")
+
+        return wrapped.result()
+
+
+_SEARCH_POOL = _BoundedSearchExecutor(SEARCH_MAX_WORKERS, SEARCH_MAX_QUEUED)
+_CALL_STATE = threading.local()
+_COOLDOWN_LOCK = threading.Lock()
+_PROVIDER_COOLDOWNS: dict[str, tuple[float, str]] = {}
+_PROVIDER_FAIL_STREAK: dict[str, int] = {}
+
+
+def _reset_search_state(max_workers: int | None = None, max_queued: int | None = None) -> None:
+    """Clear cooldowns and optionally reconfigure pool limits (for deterministic tests)."""
+    with _COOLDOWN_LOCK:
+        _PROVIDER_COOLDOWNS.clear()
+        _PROVIDER_FAIL_STREAK.clear()
+    public_rows.cache_clear()
+    if max_workers is not None or max_queued is not None:
+        _SEARCH_POOL.reset_for_tests(max_workers=max_workers, max_queued=max_queued)
+
+
+def _cooldown_reason(provider: str, now: float | None = None) -> str | None:
+    ts = time.monotonic() if now is None else now
+    with _COOLDOWN_LOCK:
+        entry = _PROVIDER_COOLDOWNS.get(provider)
+        if not entry:
+            return None
+        until, reason = entry
+        if ts >= until:
+            del _PROVIDER_COOLDOWNS[provider]
+            return None
+        return reason
+
+
+def _record_cooldown(provider: str, reason: str, duration: float | None = None) -> None:
+    with _COOLDOWN_LOCK:
+        if reason == "rate_limited":
+            _PROVIDER_FAIL_STREAK[provider] = 0
+            dur = COOLDOWN_RATELIMIT_SECONDS if duration is None else duration
+            _PROVIDER_COOLDOWNS[provider] = (time.monotonic() + dur, reason)
+            return
+        streak = _PROVIDER_FAIL_STREAK.get(provider, 0) + 1
+        _PROVIDER_FAIL_STREAK[provider] = streak
+        if streak >= COOLDOWN_TRANSIENT_THRESHOLD:
+            dur = COOLDOWN_TRANSIENT_SECONDS if duration is None else duration
+            _PROVIDER_COOLDOWNS[provider] = (time.monotonic() + dur, reason)
+            _PROVIDER_FAIL_STREAK[provider] = 0
+
+
+def _clear_cooldown(provider: str) -> None:
+    with _COOLDOWN_LOCK:
+        _PROVIDER_COOLDOWNS.pop(provider, None)
+        _PROVIDER_FAIL_STREAK.pop(provider, None)
+
+
+def _is_clean_empty_exception(exc: Exception) -> bool:
+    return isinstance(exc, DDGSException) and "no results found" in str(exc).lower()
+
+
+def _classify_provider_error(exc: Exception) -> str:
+    if isinstance(exc, RatelimitException):
+        return "rate_limited"
+    if isinstance(exc, (TimeoutException, TimeoutError)):
+        return "timeout"
+    msg = str(exc).lower()
+    if "429" in msg or "rate limit" in msg or "ratelimit" in msg or "too many requests" in msg:
+        return "rate_limited"
+    if "403" in msg or "401" in msg or "forbidden" in msg or "unauthorized" in msg:
+        return "access_denied"
+    if "timed out" in msg or "timeout" in msg:
+        return "timeout"
+    return "transport_error"
+
+
+def _error_for_reason(reason: str) -> SearchError:
+    messages = {
+        "timeout": "Public search providers timed out.",
+        "rate_limited": "Public search providers are rate-limited.",
+        "access_denied": "Access denied by search provider.",
+        "overloaded": "Public search capacity is temporarily exhausted.",
+        "transport_error": "Public search providers encountered a transport failure.",
+    }
+    return SearchError("blocked", messages.get(reason, "Public search providers returned no usable response."), reason=reason)
+
+
+def _search_user_agent() -> str:
+    override = os.environ.get("TRUSTSEARCH_USER_AGENT", "").strip()
+    if override:
+        safe = re.sub(r"[\x00-\x1f\x7f]+", " ", override).strip()[:160]
+        if safe:
+            return safe
+    contact = os.environ.get("TRUSTSEARCH_CONTACT", "").strip()
+    if contact:
+        safe = re.sub(r"[\x00-\x1f\x7f]+", " ", contact).strip()[:120]
+        if safe:
+            return f"TrustSearch/1.0 ({safe})"
+    return DEFAULT_USER_AGENT
+
+
+@lru_cache(maxsize=1)
+def _ssl_context() -> ssl.SSLContext:
+    try:
+        import certifi
+        ctx = ssl.create_default_context(cafile=certifi.where())
+    except ImportError:
+        ctx = ssl.create_default_context()
+    ctx.check_hostname = True
+    ctx.verify_mode = ssl.CERT_REQUIRED
+    return ctx
+
+
+def _request_headers(url: URL, origin: URL, account: dict | None) -> dict[str, str]:
+    headers = {
+        "User-Agent": _search_user_agent(),
+        "Accept": "text/html,application/xhtml+xml,application/pdf,application/json,text/plain;q=0.9,*/*;q=0.5",
+    }
+    if url.origin() == origin:
+        headers.update(site_cookie(url, account))
+    return headers
 
 
 @dataclass
@@ -56,6 +348,7 @@ class Page:
     replaced: bool
     superseded: bool = False
     final_url: str = ""
+    truncated: bool = False
 
 
 def public_socket(address):
@@ -107,27 +400,106 @@ def site_cookie(url: URL, account: dict | None) -> dict:
     return {"Cookie": account["cookie"]}
 
 
-async def download(session, address: str, account=None) -> tuple[str, str]:
+def _trim_html_preview(data: bytes, charset: str | None) -> str:
+    """Keep only complete markup/lines from a bounded HTML prefix."""
+    cut = max(data.rfind(b">"), data.rfind(b"\n"))
+    if cut > len(data) // 2:
+        data = data[:cut + 1]
+    return data.decode(charset or "utf-8", errors="replace")
+
+
+def _pdf_to_html(data: bytes) -> str:
+    """Extract text from a complete downloaded PDF into escaped, untrusted-safe HTML paragraphs."""
+    from pypdf import PdfReader
+
+    reader = PdfReader(io.BytesIO(data))
+    if getattr(reader, "is_encrypted", False):
+        raise ValueError("Encrypted PDF")
+    pages = reader.pages[:MAX_PDF_PAGES]
+    parts: list[str] = []
+    title = ""
+    meta = getattr(reader, "metadata", None)
+    if meta and getattr(meta, "title", None):
+        title = html_mod.escape(str(meta.title).strip()[:160])
+    if title:
+        parts.append(f"<h1>{title}</h1>")
+    for idx, pdf_page in enumerate(pages, start=1):
+        text = (pdf_page.extract_text() or "").strip()
+        if not text:
+            continue
+        parts.append(f"<h2>Page {idx}</h2>")
+        for para in re.split(r"\n{2,}", text):
+            cleaned = clean(para)
+            if cleaned:
+                parts.append(f"<p>{html_mod.escape(cleaned)}</p>")
+    if not parts:
+        raise ValueError("No readable PDF text")
+    return "<html><body>" + "\n".join(parts) + "</body></html>"
+
+
+async def _download_ex(
+    session,
+    address: str,
+    account=None,
+    *,
+    timeout_seconds: float | None = None,
+) -> tuple[str, str, bool]:
+    """Download HTML (bounded preview), text/JSON, or complete PDF with verified TLS and no bypasses."""
     url = web_url(address)
     origin = url.origin()
-    async with asyncio.timeout(5):
+    is_pdf_hint = url.path.lower().endswith(".pdf")
+    budget = timeout_seconds if timeout_seconds is not None else (
+        PDF_DOWNLOAD_TIMEOUT_SECONDS if is_pdf_hint else DOWNLOAD_TIMEOUT_SECONDS
+    )
+    budget = max(0.5, min(budget, PDF_DOWNLOAD_TIMEOUT_SECONDS))
+    async with asyncio.timeout(budget):
         for _ in range(4):
-            headers = site_cookie(url, account) if url.origin() == origin else {}
+            headers = _request_headers(url, origin, account)
             async with session.get(url, headers=headers, allow_redirects=False) as response:
                 if response.status in {301, 302, 303, 307, 308}:
-                    url = web_url(urljoin(str(url), response.headers.get("Location", "")))
+                    location = response.headers.get("Location", "")
+                    if not location:
+                        raise ValueError("Redirect missing Location")
+                    url = web_url(urljoin(str(url), location))
                     continue
+                if response.status in {401, 403}:
+                    raise _AccessDeniedError(response.status)
                 response.raise_for_status()
-                if not (response.content_type.startswith("text/") or
-                        response.content_type in {"application/json", "application/xhtml+xml"}):
+                ctype = (response.content_type or "").lower()
+                is_pdf = ctype == "application/pdf" or (
+                    url.path.lower().endswith(".pdf") and ctype in {"application/octet-stream", ""}
+                )
+                is_html = ctype in {"text/html", "application/xhtml+xml"}
+                if is_pdf:
+                    body = bytearray()
+                    async for chunk in response.content.iter_chunked(65536):
+                        body.extend(chunk)
+                        if len(body) > MAX_PDF_BYTES:
+                            raise ValueError("PDF exceeds download limit")
+                    html_doc = await asyncio.to_thread(_pdf_to_html, bytes(body))
+                    return str(url), html_doc, False
+                if not (ctype.startswith("text/") or ctype in {"application/json", "application/xhtml+xml"}):
                     raise ValueError("Non-text response")
                 body = bytearray()
+                truncated = False
                 async for chunk in response.content.iter_chunked(65536):
-                    body.extend(chunk)
-                    if len(body) > 2_000_000:
+                    remaining = MAX_HTML_PREVIEW_BYTES - len(body)
+                    if len(chunk) > remaining:
+                        if is_html or ctype == "text/plain":
+                            body.extend(chunk[:remaining])
+                            truncated = True
+                            break
                         raise ValueError("Source too large")
-                return str(url), body.decode(response.charset or "utf-8", errors="replace")
+                    body.extend(chunk)
+                if truncated:
+                    return str(url), _trim_html_preview(bytes(body), response.charset), True
+                return str(url), body.decode(response.charset or "utf-8", errors="replace"), False
     raise ValueError("Too many redirects")
+
+
+async def download(session, address: str, account=None) -> tuple[str, str]:
+    final_url, body, _ = await _download_ex(session, address, account)
+    return final_url, body
 
 
 # Page text is always data. Never execute scripts or emit raw search snippets.
@@ -208,21 +580,48 @@ def as_date(value) -> date | None:
     return None
 
 
+def _looks_like_future_non_pub_date(tag) -> bool:
+    """Skip table cells or time elements labeled as future effective/EOL/deadline dates."""
+    if tag.find_parent("table") is not None:
+        return True
+    chunks = [tag.get_text(" ", strip=True)[:120]]
+    if tag.previous_sibling is not None:
+        chunks.append(str(tag.previous_sibling)[-80:])
+    if tag.next_sibling is not None:
+        chunks.append(str(tag.next_sibling)[:80])
+    parent = tag.parent
+    if parent is not None and parent.name not in {"body", "main", "article", "[document]"}:
+        chunks.append(parent.get_text(" ", strip=True)[:160])
+    return bool(_FUTURE_DATE_LABEL.search(" ".join(chunks)))
+
+
 def page_date(soup) -> date | None:
     for selector in ('meta[property="article:modified_time"]', '[itemprop="dateModified"]',
                      'meta[property="article:published_time"]', '[itemprop="datePublished"]',
-                     'meta[name="date"]', 'time[datetime]', 'time'):
+                     'meta[name="date"]', 'meta[name="pubdate"]',
+                     'meta[name="DC.date.issued"]', 'meta[name="dcterms.date"]'):
         tag = soup.select_one(selector)
         if tag:
             stamp = as_date(tag.get("content") or tag.get("datetime") or tag.get_text())
             if stamp:
                 return stamp
     label = re.search(
-        r"\b(?:last updated|updated|published|revised|last modified)(?: on)?\s*:?\s*"
+        r"\b(?:last updated|updated|published|revised|last modified|released on|posted on)(?: on)?\s*:?\s*"
         r"(\d{4}-\d\d-\d\d|[A-Za-z]{3,9} \d{1,2},? \d{4}|\d{1,2} [A-Za-z]{3,9} \d{4})",
         soup.get_text(" ", strip=True)[:5000], re.I,
     )
-    return as_date(label[1]) if label else None
+    if label:
+        stamp = as_date(label[1])
+        if stamp:
+            return stamp
+    for selector in ("time[datetime]", "time"):
+        for tag in soup.select(selector):
+            if _looks_like_future_non_pub_date(tag):
+                continue
+            stamp = as_date(tag.get("content") or tag.get("datetime") or tag.get_text())
+            if stamp:
+                return stamp
+    return None
 
 
 def visible_passages(body):
@@ -326,22 +725,86 @@ def web_search(query: str) -> list[dict]:
 @lru_cache(maxsize=64)
 def public_rows(query: str, window: int) -> list[dict]:
     terms = words(query)
-    weak = []
-    for providers in ("yahoo,duckduckgo,brave", "mojeek,wikipedia,bing"):
-        try:
-            rows = DDGS(timeout=3).text(query, max_results=14, backend=providers)
-        except (DDGSException, OSError, ValueError):
+    weak: list[dict] = []
+    report: _ProviderReport | None = getattr(_CALL_STATE, "report", None)
+    deadline: float | None = getattr(_CALL_STATE, "deadline", None)
+    cancelled: threading.Event | None = getattr(_CALL_STATE, "cancelled", None)
+    saw_clean_empty = False
+    errors: list[str] = []
+    attempted_any = False
+
+    for providers in PROVIDER_BATCHES:
+        if cancelled is not None and cancelled.is_set():
+            errors.append("timeout")
+            break
+        cool = _cooldown_reason(providers)
+        if cool is not None:
+            if report is not None:
+                report.cooldown_skips += 1
+            errors.append(cool)
             continue
+        if deadline is not None:
+            remaining = deadline - time.monotonic()
+            if remaining < 0.4:
+                errors.append("timeout")
+                break
+            call_timeout = max(0.5, min(PROVIDER_CALL_TIMEOUT_SECONDS, remaining))
+        else:
+            call_timeout = PROVIDER_CALL_TIMEOUT_SECONDS
+
+        attempted_any = True
+        if report is not None:
+            report.attempted += 1
+        try:
+            rows = DDGS(timeout=call_timeout).text(query, max_results=14, backend=providers)
+        except ValueError:
+            if report is not None:
+                report.failed += 1
+            errors.append("transport_error")
+            continue
+        except (DDGSException, OSError) as exc:
+            if _is_clean_empty_exception(exc):
+                _clear_cooldown(providers)
+                saw_clean_empty = True
+                if report is not None:
+                    report.succeeded += 1
+                    report.clean_empty += 1
+                continue
+            reason = _classify_provider_error(exc)
+            _record_cooldown(providers, reason)
+            if report is not None:
+                report.failed += 1
+                report.errors.append(reason)
+            errors.append(reason)
+            continue
+
+        _clear_cooldown(providers)
+        if report is not None:
+            report.succeeded += 1
         rows = [row for row in rows or [] if isinstance(row, dict)]
+        if not rows:
+            saw_clean_empty = True
+            if report is not None:
+                report.clean_empty += 1
+            continue
         overlap = max((len(terms & words(f"{r.get('title', '')} {r.get('body', '')}"))
                        for r in rows), default=0)
         if overlap >= min(2, len(terms)):
             return rows + weak
         if overlap:
             weak.extend(rows)
+
     if weak:
         return weak
-    raise SearchError("blocked", "Public search providers returned no usable response.")
+    if saw_clean_empty and not errors:
+        return []
+    if errors:
+        for priority_reason in ("timeout", "rate_limited", "access_denied", "transport_error"):
+            if priority_reason in errors:
+                raise _error_for_reason(priority_reason)
+    if not attempted_any and errors:
+        raise _error_for_reason(errors[0])
+    raise SearchError("blocked", "Public search providers returned no usable response.", reason="blocked")
 
 
 def source_key(url: URL) -> URL:
@@ -411,52 +874,198 @@ def interests(role: str | None) -> tuple[set[str], str]:
 def expansion(query: str) -> str:
     """One additional public query at most, built only from the original topic."""
     terms = words(query)
+    if _DOMAIN_TOKEN.search(query) or _SECTION_REF.search(query):
+        return ""
     if VERSION.search(query) or terms & {"sdk", "api", "changelog"}:
         return "official documentation"
     if terms & {"revenue", "profit", "earnings", "expenses", "assets", "dividend"}:
         return "annual report"
+    if len(terms) >= 8:
+        return ""
     if YEAR.search(query) or len(terms) >= 5:
         return "official"
     return ""
 
 
-async def discover_public(query: str, hint: str) -> list[Candidate]:
+def relaxed_query(query: str, seen_queries: set[str]) -> str:
+    """Build one compact entity/artifact/year fallback only when it genuinely relaxes the query."""
+    orig_norm_set = frozenset(re.findall(r"[a-z0-9]+", query.casefold()))
+    had_constraints = bool(_DOMAIN_TOKEN.search(query) or _SECTION_REF.search(query))
+    cleaned = _DOMAIN_TOKEN.sub(" ", query)
+    cleaned = _SECTION_REF.sub(" ", cleaned)
+    tokens = re.findall(r"[A-Za-z0-9][A-Za-z0-9._-]*", cleaned)
+    kept: list[tuple[int, bool, str]] = []
+    seen_tok: set[str] = set()
+    for idx, tok in enumerate(tokens):
+        clean_tok = tok.rstrip(",;:")
+        low = clean_tok.casefold().rstrip(".")
+        if not low or low in STOP or low in _RELAX_DROP or low in seen_tok:
+            continue
+        seen_tok.add(low)
+        is_key = (
+            bool(YEAR.fullmatch(low))
+            or bool(VERSION.fullmatch(low))
+            or bool(re.match(r"^(?:10-k|10-q|8-k|rfc|v\d+)", low))
+            or clean_tok[:1].isupper()
+        )
+        kept.append((idx, is_key, clean_tok))
+    if len(kept) > 6:
+        chosen = sorted(kept, key=lambda item: (not item[1], item[0]))[:6]
+        chosen.sort(key=lambda item: item[0])
+    else:
+        chosen = kept
+    candidate = " ".join(tok for _, _, tok in chosen).strip()
+    cand_norm = " ".join(candidate.casefold().split())
+    cand_set = frozenset(re.findall(r"[a-z0-9]+", cand_norm))
+    if not cand_norm or cand_norm in seen_queries:
+        return ""
+    # Skip no-op reorderings: require dropped constraints or a strictly smaller token set.
+    if not had_constraints and cand_set == orig_norm_set:
+        return ""
+    if any(frozenset(re.findall(r"[a-z0-9]+", s)) == cand_set for s in seen_queries):
+        return ""
+    return candidate
+
+
+def _merge_candidates(pools: list[list[Candidate]]) -> list[Candidate]:
+    found: dict[URL, Candidate] = {}
+    for group in zip_longest(*pools):
+        for lead in group:
+            if not lead:
+                continue
+            key = source_key(URL(lead.url))
+            existing = found.get(key)
+            if existing is None:
+                found[key] = lead
+            else:
+                if existing.published is None and lead.published is not None:
+                    existing.published = lead.published
+                if len(lead.summary) > len(existing.summary):
+                    existing.summary = lead.summary
+    return list(found.values())
+
+
+def _is_weak_discovery(query: str, leads: list[Candidate]) -> bool:
+    if len(leads) < 2:
+        return True
+    terms = topic_words(query)
+    if not terms:
+        return False
+    best_overlap = max(
+        (len(terms & topic_words(f"{c.title} {c.summary} {URL(c.url).host} {URL(c.url).path}")) for c in leads),
+        default=0,
+    )
+    return best_overlap < min(2, len(terms))
+
+
+def _record_diag(report: _ProviderReport, reason: str, *, partial: bool, fallback_used: bool) -> None:
+    active, queued = _SEARCH_POOL.snapshot()
+    diagnostics.search_outcome(
+        reason=reason,
+        providers_attempted=report.attempted,
+        providers_succeeded=report.succeeded,
+        providers_failed=report.failed,
+        cooldown_skips=report.cooldown_skips,
+        partial=partial,
+        fallback_used=fallback_used,
+        active_workers=active,
+        queued_workers=queued,
+    )
+
+
+def _pick_error_reason(errors: list[str]) -> str:
+    for r in ("timeout", "rate_limited", "overloaded", "access_denied", "transport_error"):
+        if r in errors:
+            return r
+    return errors[0] if errors else "blocked"
+
+
+async def _run_query_batch(
+    queries: list[str],
+    deadline: float,
+    report: _ProviderReport,
+) -> tuple[list[list[Candidate]], list[str], bool]:
+    responses = await asyncio.gather(*(
+        _SEARCH_POOL.run(web_search, text, deadline=deadline, report=report)
+        for text in queries
+    ), return_exceptions=True)
+
+    pools: list[list[Candidate]] = []
+    errors: list[str] = []
+    saw_empty = False
+    for rows in responses:
+        if isinstance(rows, SearchError):
+            errors.append(rows.reason)
+            continue
+        if isinstance(rows, (TimeoutError, TimeoutException)):
+            errors.append("timeout")
+            continue
+        if isinstance(rows, RatelimitException):
+            errors.append("rate_limited")
+            continue
+        if isinstance(rows, (OSError, DDGSException)):
+            errors.append(_classify_provider_error(rows))
+            continue
+        if isinstance(rows, BaseException):
+            raise rows
+        parsed = candidates(rows, "")
+        if parsed:
+            pools.append(parsed)
+        else:
+            saw_empty = True
+    return pools, errors, saw_empty
+
+
+async def discover_public(query: str, hint: str, *, deadline: float | None = None) -> list[Candidate]:
+    now = time.monotonic()
+    disc_deadline = now + DISCOVERY_BUDGET_SECONDS if deadline is None else min(deadline, now + DISCOVERY_BUDGET_SECONDS)
     queries = [query]
     hint = hint or expansion(query)
     if hint and not words(hint) <= words(query):
         queries.insert(0, f"{query} {hint}")
 
-    # Both searches share the original time budget. A slow or blocked backend
-    # must not discard usable results from its peer.
-    responses = await asyncio.gather(*(
-        asyncio.wait_for(asyncio.to_thread(web_search, text), timeout=8)
-        for text in queries
-    ), return_exceptions=True)
-    pools = []
-    for rows in responses:
-        if isinstance(rows, (SearchError, OSError, DDGSException)):
-            continue
-        if isinstance(rows, BaseException):
-            raise rows
-        pools.append(candidates(rows, ""))
-    if not pools:
-        raise SearchError("blocked", "Public search providers returned no usable response.")
+    seen_queries = {" ".join(q.casefold().split()) for q in queries}
+    report = _ProviderReport()
+    initial_deadline = min(disc_deadline, now + INITIAL_SEARCH_TIMEOUT_SECONDS)
 
-    # Interleave for tie-breaking. Score the union before the fetch cutoff.
-    found = {}
-    for group in zip_longest(*pools):
-        for lead in group:
-            if lead:
-                found.setdefault(source_key(URL(lead.url)), lead)
-    return list(found.values())
+    # Run inside the dedicated bounded executor so stalled DDGS threads cannot starve /inspect or /open.
+    pools, errors, saw_empty = await _run_query_batch(queries, initial_deadline, report)
+    leads = _merge_candidates(pools)
+    fallback_used = False
+
+    # At most one compact relaxed fallback when initial discovery is weak and sufficient time remains.
+    remaining = disc_deadline - time.monotonic()
+    all_cooled_down = report.attempted == 0 and report.cooldown_skips > 0 and not saw_empty and not leads
+    if _is_weak_discovery(query, leads) and remaining >= MIN_FALLBACK_SECONDS and not all_cooled_down:
+        if "overloaded" not in errors and "rate_limited" not in errors:
+            alt = relaxed_query(query, seen_queries)
+            if alt:
+                fallback_used = True
+                fb_pools, fb_errors, fb_empty = await _run_query_batch([alt], disc_deadline, report)
+                pools.extend(fb_pools)
+                errors.extend(fb_errors)
+                saw_empty = saw_empty or fb_empty
+                leads = _merge_candidates(pools)
+
+    partial = bool(errors or report.failed or report.cooldown_skips)
+    if leads:
+        _record_diag(report, "ok", partial=partial, fallback_used=fallback_used)
+        return leads
+    if saw_empty and not errors and not report.failed:
+        _record_diag(report, "empty", partial=False, fallback_used=fallback_used)
+        return []
+    reason = _pick_error_reason(errors or report.errors)
+    _record_diag(report, reason, partial=partial, fallback_used=fallback_used)
+    raise _error_for_reason(reason)
 
 
 def source_trust(url: URL, text: str, verified: bool) -> float:
     trust = 0.43 if url.scheme == "https" else 0.32
     if url.host.endswith((".gov", ".edu", ".gov.uk", ".ac.uk", ".int")):
         trust += 0.22
-    if url.host.startswith(("docs.", "developer.", "support.")) or re.search(
-        r"/(docs?|reference|manual|standards|regulations|research)/", url.path, re.I
+    if url.host.startswith(("docs.", "developer.", "support.", "devguide.", "investor.", "ir.")) or re.search(
+        r"/(docs?|reference|manual|standards|regulations|research|support|edgar|rfc|versions?|release)/",
+        url.path, re.I,
     ):
         trust += 0.14
     if re.search(r"affiliate|sponsored|earn a commission|advertorial|coupon", text, re.I):
@@ -464,6 +1073,34 @@ def source_trust(url: URL, text: str, verified: bool) -> float:
     if verified:
         trust += 0.15
     return round(max(0.05, min(trust, 1.0)), 2)
+
+
+def _is_link_hub(url: URL, title: str, page: Page | None = None, has_evidence: bool = False) -> bool:
+    if not _LINK_HUB_PATH.search(url.path):
+        return False
+    if has_evidence:
+        return False
+    if page is not None and len(page.passages) > 8:
+        return False
+    return True
+
+
+def _explicit_host_match(url: URL, query: str) -> bool:
+    host = (url.host or "").lower().rstrip(".")
+    for raw in _DOMAIN_TOKEN.findall(query):
+        dom = raw.lower().rstrip(".")
+        if host == dom or host.endswith("." + dom):
+            return True
+    return False
+
+
+def _exact_host_match(url: URL, query: str) -> bool:
+    host = (url.host or "").lower().rstrip(".")
+    for raw in _DOMAIN_TOKEN.findall(query):
+        dom = raw.lower().rstrip(".")
+        if host == dom or host == f"www.{dom}":
+            return True
+    return False
 
 
 def subject_phrase(query: str) -> str:
@@ -523,7 +1160,7 @@ def host_match(url: URL, topic: Topic) -> bool:
     return bool(labels & topic.terms)
 
 
-def priority(item: Candidate, topic: Topic, role: set[str]) -> float:
+def priority(item: Candidate, topic: Topic, role: set[str], query: str = "") -> float:
     """First pass over every listing, including the path of sparse results."""
     url = URL(item.url)
     label = f"{item.title} {unquote(url.path).replace('_', ' ')} {url.host}"
@@ -533,6 +1170,13 @@ def priority(item: Candidate, topic: Topic, role: set[str]) -> float:
     score += min(3, len((tokens | summary) & role))
     score += 2 * source_trust(url, item.title + " " + item.summary, False)
     score += 1.2 * host_match(url, topic)
+    if query:
+        if _exact_host_match(url, query):
+            score += 1.6
+        elif _explicit_host_match(url, query):
+            score += 0.6
+    if _is_link_hub(url, item.title):
+        score -= 1.2
     return score + topic.match(label)
 
 
@@ -569,7 +1213,8 @@ def excerpt(passage: Passage, terms: set[str]) -> str:
 
 
 def rank(candidate: Candidate, page: Page | None, topic: Topic, role: set[str],
-         today: date, max_age: int | None, *, role_discovery: bool = False) -> tuple[float, dict] | None:
+         today: date, max_age: int | None, *, role_discovery: bool = False,
+         query: str = "") -> tuple[float, dict] | None:
     terms = topic.terms
     url = web_url(candidate.url)
     title = page.title if page and page.title else candidate.title
@@ -635,12 +1280,24 @@ def rank(candidate: Candidate, page: Page | None, topic: Topic, role: set[str],
     score += 0.65 * min(3, len(role & (context | best_terms)))
     if role_discovery and best and role & best_terms:
         score += 0.6
+    if query:
+        if _exact_host_match(url, query):
+            score += 1.0
+        elif _explicit_host_match(url, query):
+            score += 0.35
+    if _is_link_hub(url, title, page, has_evidence=bool(best and re.search(r"\d", best.text))):
+        score -= 1.2
     if age is not None:
-        score += 0.9 / (1 + age / 365)
+        recency = 0.9 / (1 + age / 365)
+        if not primary and trust < 0.7:
+            recency *= 0.5
+        score += recency
 
     flags = []
     if replaced:
         flags.append("Possibly superseded.")
+    if page and page.truncated:
+        flags.append("Preview only.")
     if best:
         detail = excerpt(best, terms)
         unsafe = INSTRUCTION.search(detail) or _has_injection(detail) or _has_injection(best.context)
@@ -701,13 +1358,28 @@ def order_results(query: str, topic: Topic, ranked: list[tuple[float, dict, Page
     return list(unique.values())[:10]
 
 
-async def fetch_page(session, candidate: Candidate, account) -> Page | None:
+_ORIG_DOWNLOAD = download
+
+
+async def fetch_page(session, candidate: Candidate, account, *, deadline: float | None = None) -> Page | None:
     try:
-        address, html = await download(session, candidate.url, account)
+        remaining = None if deadline is None else max(0.5, deadline - time.monotonic())
+        if download is _ORIG_DOWNLOAD:
+            address, html, truncated = await _download_ex(
+                session, candidate.url, account, timeout_seconds=remaining
+            )
+        else:
+            if remaining is not None:
+                async with asyncio.timeout(remaining):
+                    address, html = await download(session, candidate.url, account)
+            else:
+                address, html = await download(session, candidate.url, account)
+            truncated = False
         page = await asyncio.to_thread(read_page, html)
         page.final_url = address
+        page.truncated = truncated
         return page
-    except (aiohttp.ClientError, OSError, ValueError, LookupError):
+    except (_AccessDeniedError, aiohttp.ClientError, OSError, ValueError, LookupError):
         return None
 
 
@@ -715,41 +1387,60 @@ def rerank(query, topic, role, max_age, role_discovery, leads, pages):
     today = datetime.now(timezone.utc).date()
     ranked = []
     for candidate, page in zip(leads, pages):
-        result = rank(candidate, page, topic, role, today, max_age, role_discovery=role_discovery)
+        result = rank(candidate, page, topic, role, today, max_age,
+                      role_discovery=role_discovery, query=query)
         if result:
             ranked.append((*result, page))
     return {"results": order_results(query, topic, ranked)}
 
 
 async def find(request: dict) -> dict:
+    deadline = time.monotonic() + FIND_TOTAL_BUDGET_SECONDS
     query = request["query"].strip()
     topic = Topic(query)
     if not topic.terms:
+        diagnostics.search_outcome(reason="empty")
         return {"results": []}
     role, hint = interests(request["role"])
     max_age = (request["freshness"] or {}).get("max_age_days")
     source = request.get("source")
     account = request.get("account") if source else None
-    connector = aiohttp.TCPConnector(socket_factory=public_socket, limit=10)
+    connector = aiohttp.TCPConnector(ssl=_ssl_context(), socket_factory=public_socket, limit=10)
     async with aiohttp.ClientSession(connector=connector, cookie_jar=aiohttp.DummyCookieJar()) as session:
         site = None
         if source:
             try:
                 address = search_address(source["search_url"], query)
                 site = web_url(address).origin()
-                base, body = await download(session, address, account)
+                fetch_budget = max(0.5, deadline - time.monotonic() - 2.0)
+                if download is _ORIG_DOWNLOAD:
+                    base, body, _ = await _download_ex(session, address, account, timeout_seconds=fetch_budget)
+                else:
+                    async with asyncio.timeout(fetch_budget):
+                        base, body = await download(session, address, account)
                 rows = await asyncio.to_thread(discovery_rows, base, body)
                 leads = candidates(rows, base)
+            except _AccessDeniedError as exc:
+                diagnostics.search_outcome(reason="access_denied")
+                raise SearchError("blocked", str(exc), reason="access_denied") from exc
+            except TimeoutError as exc:
+                diagnostics.search_outcome(reason="timeout")
+                raise SearchError("blocked", "Supplied search source timed out.", reason="timeout") from exc
             except (aiohttp.ClientError, OSError, ValueError, LookupError) as exc:
-                raise SearchError("blocked", "Could not read the supplied search source.") from exc
+                diagnostics.search_outcome(reason="transport_error")
+                raise SearchError("blocked", "Could not read the supplied search source.", reason="transport_error") from exc
         else:
-            leads = await discover_public(query, hint)
+            disc_deadline = min(deadline - 5.0, time.monotonic() + DISCOVERY_BUDGET_SECONDS)
+            if disc_deadline <= time.monotonic() + 0.5:
+                disc_deadline = max(time.monotonic() + 1.0, deadline - 1.5)
+            leads = await discover_public(query, hint, deadline=disc_deadline)
 
-        leads.sort(key=lambda item: priority(item, topic, role), reverse=True)
+        leads.sort(key=lambda item: priority(item, topic, role, query), reverse=True)
         candidate_count = len(leads)
         leads = leads[:14]
+        page_deadline = max(time.monotonic() + 0.5, deadline - 1.5)
         pages = await asyncio.gather(*(
-            fetch_page(session, lead, account if URL(lead.url).origin() == site else None)
+            fetch_page(session, lead, account if URL(lead.url).origin() == site else None, deadline=page_deadline)
             for lead in leads
         ))
 
