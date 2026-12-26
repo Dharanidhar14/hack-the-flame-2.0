@@ -1,0 +1,13 @@
+aiohttp>=3.12,<4
+beautifulsoup4>=4.13,<5
+ddgs>=9.16,<10
+fastapi>=0.115,<1
+lxml>=5,<7
+pydantic>=2.10,<3
+python-dateutil>=2.9,<5
+uvicorn>=0.34,<1
+yarl>=1.18,<2
+
+# Local API tests
+httpx>=0.28,<1
+pytest>=8,<10
