@@ -173,6 +173,122 @@ def test_role_selects_a_sentence_whose_subject_is_in_the_heading(site):
     assert "30 MB" in run(rows, role="engineering")["results"][0]["why"]
 
 
+@pytest.mark.parametrize("role,hint,fact", [
+    ("finance", "pricing", "Monthly billing costs depend on the number of seats."),
+    ("engineering", "limits", "The API has CPU and memory limits per request."),
+    ("security", "isolation", "Isolation and encryption protect each tenant."),
+])
+def test_role_discovers_a_source_absent_from_general_results(site, monkeypatch, role, hint, fact):
+    pages, calls, _ = site
+    query = "Juniper workspace"
+    searches = []
+    pages["/overview"] = "<p>Juniper workspace overview for all subscribers.</p>"
+    pages["/details"] = f"<h1>Juniper workspace</h1><p>{fact}</p>"
+
+    def provider(text):
+        searches.append(text)
+        rows = [{"url": BASE + "/overview", "title": query}]
+        if text.startswith(query) and hint in text.split():
+            rows.append({"url": BASE + "/details", "title": query})
+        return rows
+
+    monkeypatch.setattr(search, "web_search", provider)
+    hits = post({**REQUEST, "query": query, "role": role})["results"]
+    assert len(searches) == 2 and query in searches
+    assert hits[0]["url"] == BASE + "/details"
+    assert fact in hits[0]["why"]
+    assert len(calls) == 2  # Shared overview fetched only once.
+
+
+@pytest.mark.parametrize("failure", ["blocked", "empty", "unrelated", "timeout"])
+def test_general_discovery_survives_unusable_role_results(site, monkeypatch, failure):
+    pages, _, _ = site
+    pages["/general"] = "<p>Orchid export quota is 27 files per minute.</p>"
+
+    def provider(text):
+        if text == REQUEST["query"]:
+            return [{"url": BASE + "/general", "title": text}]
+        if failure == "blocked":
+            raise search.SearchError("blocked", "Unavailable")
+        if failure == "timeout":
+            raise TimeoutError
+        if failure == "unrelated":
+            return [{"url": f"{BASE}/other/{i}", "title": "Pricing billing costs"} for i in range(14)]
+        return []
+
+    monkeypatch.setattr(search, "web_search", provider)
+    hits = post({**REQUEST, "role": "finance"})["results"]
+    assert [hit["url"] for hit in hits] == [BASE + "/general"]
+
+
+def test_role_does_not_rewrite_supplied_search(site):
+    pages, calls, run = site
+    pages["/manual"] = "<p>Orchid export quota uses API limits.</p>"
+    run([{"url": "/manual"}], role="engineering")
+    assert parse_qs(urlsplit(calls[0][0]).query) == {"q": [REQUEST["query"]]}
+    assert len(calls) == 2
+
+
+def test_current_release_beats_future_and_recently_edited_old_version(site):
+    pages, _, run = site
+    today = search.datetime.now(search.timezone.utc).date()
+    rows = []
+    for version, age in [("2.9", 0), ("2.10", 30), ("3.0", -1)]:
+        path = f"/docs/v{version}/sync"
+        stamp = today - timedelta(days=age)
+        pages[path] = (f"<h1>Sequoia sync v{version}</h1><time datetime='{stamp}'></time>"
+                       "<p>Sequoia sync supports incremental transfers.</p>")
+        rows.append({"url": path})
+    hits = run(rows, query="Sequoia sync")["results"]
+    assert hits[0]["url"].endswith("/v2.10/sync")
+    assert all("/v3.0/" not in hit["url"] for hit in hits)
+    old = run(rows, query="Sequoia sync version 2.9")["results"]
+    assert old[0]["url"].endswith("/v2.9/sync")
+
+
+def test_ordinary_search_excludes_superseded_and_future_but_keeps_historical_target(site):
+    pages, _, run = site
+    tomorrow = search.datetime.now(search.timezone.utc).date() + timedelta(days=1)
+    pages["/old"] = ("<h1>Superseded 2019 Cedar parking policy</h1>"
+                     "<p>Cedar parking policy allowed overnight stays.</p>")
+    pages["/now"] = "<h1>Cedar parking policy</h1><p>Vehicles must leave by sunset.</p>"
+    rows = [{"url": "/old"}, {"url": "/now"},
+            {"url": "/next", "title": "Cedar parking policy", "date": str(tomorrow)}]
+    hits = run(rows, query="Cedar parking policy")["results"]
+    assert [hit["url"] for hit in hits] == [BASE + "/now"]
+    historical = run(rows, query="Cedar parking policy in 2019")["results"]
+    assert historical[0]["url"] == BASE + "/old"
+    assert "superseded" in historical[0]["why"].lower()
+
+
+def test_unrelated_version_series_do_not_compete(site):
+    pages, _, run = site
+    pages["/editor/v2"] = "<p>Juniper editor supports text formatting.</p>"
+    pages["/server/v9"] = "<p>Juniper server accepts connections.</p>"
+    hits = run([{"url": path} for path in pages], query="Juniper")["results"]
+    assert len(hits) == 2
+    assert all("older version" not in hit["why"].lower() for hit in hits)
+
+
+def test_unverified_higher_version_cannot_displace_current_document(site):
+    pages, _, run = site
+    pages["/v5/guide"] = "<h1>Juniper editor v5</h1><p>Juniper editor supports text formatting.</p>"
+    rows = [{"url": "/v6/guide", "title": "Juniper editor v6"}, {"url": "/v5/guide"}]
+    first = run(rows, query="Juniper editor")["results"][0]
+    assert first["url"].endswith("/v5/guide")
+    assert "Older version" not in first["why"]
+
+
+def test_supersession_notice_and_explicit_fiscal_year(site):
+    pages, _, run = site
+    pages["/retired"] = ("<h1>Juniper rates FY2018</h1><p>Superseded by the revised fee schedule.</p>"
+                         "<p>Juniper rates included a maintenance fee.</p>")
+    pages["/current"] = "<h1>Juniper rates</h1><p>Juniper rates include free maintenance.</p>"
+    rows = [{"url": path} for path in pages]
+    assert [r["url"] for r in run(rows, query="Juniper rates")["results"]] == [BASE + "/current"]
+    assert run(rows, query="Juniper rates FY2018")["results"][0]["url"] == BASE + "/retired"
+
+
 def test_trust_duplicate_fragments_and_count_limit(site):
     pages, _, run = site
     pages["/quota"] = "<p>Orchid export quota documented for enterprise accounts.</p>"

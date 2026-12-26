@@ -10,6 +10,7 @@ import unicodedata
 from dataclasses import dataclass
 from datetime import date, datetime, timezone
 from functools import lru_cache
+from itertools import zip_longest
 from urllib.parse import quote, unquote, urljoin
 
 import aiohttp
@@ -40,6 +41,7 @@ class Page:
     sentences: list[str]
     published: date | None
     replaced: bool
+    superseded: bool = False
 
 
 def public_socket(address):
@@ -142,6 +144,15 @@ REPLACED = re.compile(
     r"\b(?:superseded|obsolete|archived|outdated|no longer (?:current|supported|valid)|"
     r"replaced by|previous version|deprecated version)\b", re.I
 )
+SUPERSEDED = re.compile(
+    r"\b(?:superseded|obsolete|no longer (?:current|supported|valid)|replaced by)\b", re.I
+)
+SUPERSESSION_NOTICE = re.compile(
+    r"\b(?:superseded by|this (?:page|document|version|policy|guide) "
+    r"(?:is |was |has been )?" + SUPERSEDED.pattern + r")", re.I
+)
+VERSION = re.compile(r"\b(?:version\s*|v)(\d{1,3}(?:\.\d{1,3}){0,3})\b", re.I)
+YEAR = re.compile(r"\b(?:fy)?((?:19|20)\d\d)\b", re.I)
 
 
 def clean(text: str) -> str:
@@ -224,8 +235,10 @@ def read_page(html: str) -> Page:
         for line in re.split(r"(?<=[.!?。])\s+", block):
             if 12 <= len(line) <= 228 and not INSTRUCTION.search(line) and not line.endswith("..."):
                 sentences.append(line)
-    replaced = bool(REPLACED.search(title + " " + body.get_text(" ", strip=True)[:450]))
-    return Page(title, sentences, page_date(soup), replaced)
+    opening = body.get_text(" ", strip=True)[:450]
+    replaced = bool(REPLACED.search(title + " " + opening))
+    superseded = bool(SUPERSESSION_NOTICE.search(opening))
+    return Page(title, sentences, page_date(soup), replaced, superseded)
 
 
 def discovery_rows(base: str, body: str) -> list[dict]:
@@ -303,12 +316,13 @@ def candidates(rows: list[dict], base: str) -> list[Candidate]:
 STOP = set("a an the of and or for on to is it this that are at from as by in how what which "
            "does do was were has have can should would will who where when why with my i we "
            "about give me find latest current most recent new".split())
+# Only send fixed topic hints to public providers. A role can include private context.
 ROLE_TERMS = {
-    "finance financial accounting procurement": "price prices pricing cost costs billing fee rate charge budget",
-    "engineering engineer developer technical": "memory cpu quota performance limits api runtime sdk implementation",
-    "security compliance auditor": "encryption vulnerability vulnerabilities isolation patch audit privacy risk",
-    "sales marketing": "customer conversion revenue leads adoption",
-    "legal lawyer counsel": "law statute court regulation opinion ruling",
+    "finance financial accounting procurement": ("pricing billing", "price prices cost costs fee rate charge budget"),
+    "engineering engineer developer technical": ("API limits", "memory cpu quota performance runtime sdk implementation"),
+    "security compliance auditor": ("security isolation", "encryption vulnerability vulnerabilities patch audit privacy risk"),
+    "sales marketing": ("", "customer conversion revenue leads adoption"),
+    "legal lawyer counsel": ("", "law statute court regulation opinion ruling"),
 }
 
 
@@ -316,13 +330,47 @@ def words(text: str) -> set[str]:
     return set(re.findall(r"\w+", text.casefold())) - STOP
 
 
-def interests(role: str | None) -> set[str]:
+def interests(role: str | None) -> tuple[set[str], str]:
     tokens = words(role or "")
     expanded = tokens.copy()
-    for group, related in ROLE_TERMS.items():
+    hints = []
+    for group, (hint, related) in ROLE_TERMS.items():
         if tokens & words(group):
             expanded.update(related.split())
-    return expanded
+            expanded.update(words(hint))
+            if hint:
+                hints.append(hint)
+    return expanded, hints[0] if len(hints) == 1 else ""
+
+
+async def discover_public(query: str, hint: str) -> list[Candidate]:
+    queries = [query]
+    if hint and not words(hint) <= words(query):
+        queries.insert(0, f"{query} {hint}")
+
+    # Both searches share the original time budget. A slow or blocked backend
+    # must not discard usable results from its peer.
+    responses = await asyncio.gather(*(
+        asyncio.wait_for(asyncio.to_thread(web_search, text), timeout=8)
+        for text in queries
+    ), return_exceptions=True)
+    pools = []
+    for rows in responses:
+        if isinstance(rows, (SearchError, TimeoutError)):
+            continue
+        if isinstance(rows, BaseException):
+            raise rows
+        pools.append(candidates(rows, ""))
+    if not pools:
+        raise responses[0]
+
+    # Reserve space for each pool within the same 14-page fetch budget.
+    found = {}
+    for group in zip_longest(*pools):
+        for lead in group:
+            if lead:
+                found.setdefault(URL(lead.url).with_fragment(None), lead)
+    return list(found.values())[:14]
 
 
 def source_trust(url: URL, text: str, verified: bool) -> float:
@@ -341,14 +389,16 @@ def source_trust(url: URL, text: str, verified: bool) -> float:
 
 
 def rank(candidate: Candidate, page: Page | None, terms: set[str], role: set[str],
-         today: date, max_age: int | None) -> tuple[float, dict] | None:
+         today: date, max_age: int | None, *, role_discovery: bool = False) -> tuple[float, dict] | None:
     url = web_url(candidate.url)
     title = page.title if page and page.title else candidate.title
     if INSTRUCTION.search(title):
         title = url.host
     stamp = (page.published if page else None) or candidate.published
     age = (today - stamp).days if stamp else None
-    if max_age and (age is None or age < 0 or age > max_age):
+    if age is not None and age < 0:
+        return None
+    if max_age and (age is None or age > max_age):
         return None
 
     # Snippets can qualify inaccessible documents as leads, never as evidence.
@@ -393,18 +443,16 @@ def rank(candidate: Candidate, page: Page | None, terms: set[str], role: set[str
     score = 3 * coverage + 1.6 * support + 2 * trust + 0.8 * bool(best)
     score += 0.85 * bool(terms & labels)
     score += 0.65 * min(3, len(role & (context | best_terms)))
+    # Role-specific evidence can rely on a heading for the subject, while a
+    # generic overview may score highly just by repeating the original query.
+    if role_discovery and best and role & best_terms:
+        score += 0.6
     if age is not None:
-        score += 0.9 / (1 + age / 365) if age >= 0 else -2
-    if replaced:
-        score -= 3
-    if terms & set(re.findall(r"\b(?:19|20)\d\d\b", title + " " + str(stamp))):
-        score += 1.8
+        score += 0.9 / (1 + age / 365)
 
     flags = []
     if replaced:
         flags.append("Possibly superseded.")
-    if age is not None and age < 0:
-        flags.append("Future date.")
     if best:
         flags.append(f'Source text: “{best}”')
     elif page:
@@ -416,6 +464,49 @@ def rank(candidate: Candidate, page: Page | None, terms: set[str], role: set[str
         "date": stamp.isoformat() if stamp else None,
         "trust": trust, "why": " ".join(flags),
     }
+
+
+def version_info(title: str, url: URL):
+    """Compare numeric releases only within one host and document series."""
+    for label in (title, unquote(url.path)):
+        matches = VERSION.findall(label)
+        if len(matches) == 1:
+            series = VERSION.sub("#", label.casefold())
+            return (url.host, series), tuple(map(int, matches[0].split(".")))
+    return None, ()
+
+
+def order_results(query: str, ranked: list[tuple[float, dict, Page | None]]) -> list[dict]:
+    years = set(YEAR.findall(query))
+    versions = [tuple(map(int, value.split("."))) for value in VERSION.findall(query)]
+    history = bool(re.search(r"\b(?:historical|archived|superseded|previous versions?)\b", query, re.I))
+    newest = {}
+    eligible = []
+    for score, hit, page in ranked:
+        url = URL(hit["url"])
+        series, version = version_info(hit["title"], url)
+        labels = f"{hit['title']} {url.path} {hit['date'] or ''}"
+        requested = bool(years.intersection(YEAR.findall(labels))) or any(
+            version[:len(target)] == target for target in versions
+        )
+        if not (history or requested) and (
+            SUPERSEDED.search(hit["title"]) or (page and page.superseded)
+        ):
+            continue
+        replaced = bool(REPLACED.search(hit["title"]) or (page and page.replaced))
+        if version and page and not replaced:
+            newest[series] = max(newest.get(series, ()), version)
+        eligible.append((score, hit, requested, replaced, series, version))
+
+    results = []
+    for score, hit, requested, replaced, series, version in eligible:
+        older = version < newest.get(series, ())
+        if older and not replaced:
+            hit["why"] = "Older version. " + hit["why"]
+        stale = (older or replaced) and not (history or requested)
+        results.append(((requested, not stale, score), hit))
+    results.sort(key=lambda pair: pair[0], reverse=True)
+    return [hit for _, hit in results[:10]]
 
 
 async def fetch_page(session, candidate: Candidate, account) -> Page | None:
@@ -431,24 +522,24 @@ async def find(request: dict) -> dict:
     terms = words(query)
     if not terms:
         return {"results": []}
-    role = interests(request["role"])
+    role, hint = interests(request["role"])
     max_age = (request["freshness"] or {}).get("max_age_days")
     source = request.get("source")
     account = request.get("account") if source else None
     connector = aiohttp.TCPConnector(socket_factory=public_socket, limit=10)
     async with aiohttp.ClientSession(connector=connector, cookie_jar=aiohttp.DummyCookieJar()) as session:
-        base = ""
+        site = None
         if source:
             try:
                 address = search_address(source["search_url"], query)
+                site = web_url(address).origin()
                 base, body = await download(session, address, account)
                 rows = await asyncio.to_thread(discovery_rows, base, body)
+                leads = candidates(rows, base)
             except (aiohttp.ClientError, OSError, ValueError, LookupError) as exc:
                 raise SearchError("blocked", "Could not read the supplied search source.") from exc
         else:
-            rows = await asyncio.wait_for(asyncio.to_thread(web_search, query), timeout=8)
-
-        leads = candidates(rows, base)
+            leads = await discover_public(query, hint)
 
         def priority(item: Candidate):
             tokens = words(item.title + " " + item.summary)
@@ -456,7 +547,6 @@ async def find(request: dict) -> dict:
 
         leads.sort(key=priority, reverse=True)
         leads = leads[:14]
-        site = web_url(address).origin() if source else None
         pages = await asyncio.gather(*(
             fetch_page(session, lead, account if URL(lead.url).origin() == site else None)
             for lead in leads
@@ -465,8 +555,8 @@ async def find(request: dict) -> dict:
     today = datetime.now(timezone.utc).date()
     ranked = []
     for candidate, page in zip(leads, pages):
-        result = rank(candidate, page, terms, role, today, max_age)
+        result = rank(candidate, page, terms, role, today, max_age,
+                      role_discovery=not source and bool(hint))
         if result:
-            ranked.append(result)
-    ranked.sort(key=lambda pair: pair[0], reverse=True)
-    return {"results": [item for _, item in ranked[:10]]}
+            ranked.append((*result, page))
+    return {"results": order_results(query, ranked)}
