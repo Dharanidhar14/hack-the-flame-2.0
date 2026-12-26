@@ -213,14 +213,13 @@ def _parse_pep_date(raw: str, as_date_fn) -> date | None:
     return as_date_fn(normalized)
 
 
-def _match_cik_from_tickers(query: str, tickers_obj: dict[str, Any]) -> tuple[int, str, str] | None:
-    """Match an explicit company name or ticker token against SEC company_tickers.json."""
+def _match_ciks_from_tickers(query: str, tickers_obj: dict[str, Any], limit: int = 2) -> list[tuple[int, str, str]]:
+    """Match up to `limit` distinct explicit company names or tickers against SEC company_tickers.json."""
     q_norm = " " + _norm_company(query) + " "
     q_words = set(q_norm.split())
     q_upper_tokens = set(re.findall(r"(?<![A-Za-z0-9])[A-Z]{2,5}(?![A-Za-z0-9])", query)) - _NON_TICKER_WORDS
 
-    best: tuple[int, int, str, str] | None = None
-    best_tied = False
+    matches_by_key: dict[str, list[tuple[int, int, str, str]]] = {}
     for entry in tickers_obj.values():
         if not isinstance(entry, dict):
             continue
@@ -232,28 +231,47 @@ def _match_cik_from_tickers(query: str, tickers_obj: dict[str, Any]) -> tuple[in
         t_norm = _norm_company(title)
         t_words = t_norm.split()
         score = 0
+        match_key = ""
         if t_norm and f" {t_norm} " in q_norm:
-            # Prefer exact longer company-name matches (e.g., "microsoft" -> MICROSOFT CORP).
             score = 100 + len(t_norm)
+            match_key = f"name:{t_norm}"
         elif ticker and ticker in q_upper_tokens and (
             f"({ticker})" in query.upper() or f"${ticker}" in query.upper()
         ):
             score = 90 + len(ticker)
+            match_key = f"tick:{ticker}"
         elif t_words and len(t_words[0]) >= 5 and t_words[0] not in _GENERIC_COMPANY_HEADS and t_words[0] in q_words:
-            # Unique distinctive leading name (e.g. "Widgetex" -> "Widgetex Systems Inc.").
             score = 70 + len(t_words[0])
+            match_key = f"head:{t_words[0]}"
         elif ticker and ticker in q_upper_tokens and len(ticker) >= 3:
             score = 60 + len(ticker)
+            match_key = f"tick:{ticker}"
         if score <= 0:
             continue
-        if best is None or score > best[0]:
-            best = (score, cik_raw, ticker, title)
-            best_tied = False
-        elif score == best[0] and cik_raw != best[1]:
-            best_tied = True
-    if best is None or best_tied:
-        return None
-    return best[1], best[2], best[3]
+        matches_by_key.setdefault(match_key, []).append((score, cik_raw, ticker, title))
+
+    winners: list[tuple[int, int, str, str]] = []
+    seen_ciks: set[int] = set()
+    for _, items in sorted(matches_by_key.items(), key=lambda kv: max(x[0] for x in kv[1]), reverse=True):
+        top_score = max(x[0] for x in items)
+        top_items = [x for x in items if x[0] == top_score]
+        distinct_ciks = {x[1] for x in top_items}
+        # Skip ambiguous keys matching multiple distinct CIKs equally.
+        if len(distinct_ciks) != 1:
+            continue
+        best = top_items[0]
+        if best[1] in seen_ciks:
+            continue
+        seen_ciks.add(best[1])
+        winners.append(best)
+        if len(winners) >= limit:
+            break
+    return [(w[1], w[2], w[3]) for w in winners]
+
+
+def _match_cik_from_tickers(query: str, tickers_obj: dict[str, Any]) -> tuple[int, str, str] | None:
+    found = _match_ciks_from_tickers(query, tickers_obj, limit=1)
+    return found[0] if found else None
 
 
 def _pick_sec_filing(
@@ -332,11 +350,12 @@ async def resolve_sec(
     q_match = _QUARTER_RE.search(query)
     quarter = q_match.group(1) if q_match else None
 
-    cik_num: int | None = None
-    company_label = ""
+    companies: list[tuple[int, str]] = []
     if cik_match:
-        cik_num = int(cik_match.group(1))
-        company_label = f"CIK {cik_num}"
+        for raw_cik in _SEC_CIK_RE.findall(query)[:2]:
+            cnum = int(raw_cik)
+            if (cnum, f"CIK {cnum}") not in companies:
+                companies.append((cnum, f"CIK {cnum}"))
     else:
         tickers = await _fetch_json(
             session, SEC_TICKERS_URL, adapter="sec", deadline=deadline,
@@ -344,54 +363,58 @@ async def resolve_sec(
         )
         if not isinstance(tickers, dict):
             return []
-        matched = _match_cik_from_tickers(query, tickers)
-        if not matched:
+        matched_list = _match_ciks_from_tickers(query, tickers, limit=2)
+        if not matched_list:
             return []
-        cik_num, ticker, title = matched
-        company_label = f"{title} ({ticker})" if ticker else title
+        for cik_num, ticker, title in matched_list:
+            label = f"{title} ({ticker})" if ticker else title
+            companies.append((cik_num, label))
 
-    cik10 = f"{cik_num:010d}"
-    sub = await _fetch_json(
-        session, SEC_SUBMISSIONS_TMPL.format(cik10=cik10), adapter="sec",
-        deadline=deadline, user_agent=user_agent, pace_sec=True,
-    )
-    if not isinstance(sub, dict):
-        return []
-    filings = sub.get("filings") or {}
-    recent = filings.get("recent") or {}
-    picked = _pick_sec_filing(recent, form=form, target_years=years, target_quarter=quarter)
+    out: list[Any] = []
+    for cik_num, company_label in companies:
+        cik10 = f"{cik_num:010d}"
+        sub = await _fetch_json(
+            session, SEC_SUBMISSIONS_TMPL.format(cik10=cik10), adapter="sec",
+            deadline=deadline, user_agent=user_agent, pace_sec=True,
+        )
+        if not isinstance(sub, dict):
+            continue
+        filings = sub.get("filings") or {}
+        recent = filings.get("recent") or {}
+        picked = _pick_sec_filing(recent, form=form, target_years=years, target_quarter=quarter)
 
-    # Check at most one archived submissions shard if a requested year is older than `recent`.
-    if picked is None and years:
-        min_year = min(int(y) for y in years)
-        for shard in (filings.get("files") or []):
-            if not isinstance(shard, dict):
-                continue
-            fname = str(shard.get("name") or "")
-            f_from = str(shard.get("filingFrom") or "")[:4]
-            f_to = str(shard.get("filingTo") or "")[:4]
-            if not _SAFE_DOC_RE.fullmatch(fname):
-                continue
-            if f_from.isdigit() and f_to.isdigit() and int(f_from) <= min_year + 1 and int(f_to) >= min_year:
-                shard_data = await _fetch_json(
-                    session, f"https://data.sec.gov/submissions/{fname}",
-                    adapter="sec", deadline=deadline, user_agent=user_agent, pace_sec=True,
-                )
-                if isinstance(shard_data, dict):
-                    picked = _pick_sec_filing(shard_data, form=form, target_years=years, target_quarter=quarter)
-                break
+        # Check at most one archived submissions shard if a requested year is older than `recent`.
+        if picked is None and years:
+            min_year = min(int(y) for y in years)
+            for shard in (filings.get("files") or []):
+                if not isinstance(shard, dict):
+                    continue
+                fname = str(shard.get("name") or "")
+                f_from = str(shard.get("filingFrom") or "")[:4]
+                f_to = str(shard.get("filingTo") or "")[:4]
+                if not _SAFE_DOC_RE.fullmatch(fname):
+                    continue
+                if f_from.isdigit() and f_to.isdigit() and int(f_from) <= min_year + 1 and int(f_to) >= min_year:
+                    shard_data = await _fetch_json(
+                        session, f"https://data.sec.gov/submissions/{fname}",
+                        adapter="sec", deadline=deadline, user_agent=user_agent, pace_sec=True,
+                    )
+                    if isinstance(shard_data, dict):
+                        picked = _pick_sec_filing(shard_data, form=form, target_years=years, target_quarter=quarter)
+                    break
 
-    if not picked:
-        return []
-    acc_nodash = picked["accession"].replace("-", "")
-    filing_url = SEC_ARCHIVE_TMPL.format(cik_num=cik_num, acc_nodash=acc_nodash, doc=picked["doc"])
-    pub_date = as_date_fn(picked["filingDate"])
-    title = f"{company_label or sub.get('name', 'SEC Filing')} Form {picked['form']} (period {picked['reportDate']})"
-    summary = (
-        f"SEC EDGAR Form {picked['form']} filed {picked['filingDate']} "
-        f"for reporting period ending {picked['reportDate']} (CIK {cik10})."
-    )
-    return [candidate_cls(filing_url, title[:150], summary, pub_date)]
+        if not picked:
+            continue
+        acc_nodash = picked["accession"].replace("-", "")
+        filing_url = SEC_ARCHIVE_TMPL.format(cik_num=cik_num, acc_nodash=acc_nodash, doc=picked["doc"])
+        pub_date = as_date_fn(picked["filingDate"])
+        title = f"{company_label or sub.get('name', 'SEC Filing')} Form {picked['form']} (period {picked['reportDate']})"
+        summary = (
+            f"SEC EDGAR Form {picked['form']} filed {picked['filingDate']} "
+            f"for reporting period ending {picked['reportDate']} (CIK {cik10})."
+        )
+        out.append(candidate_cls(filing_url, title[:150], summary, pub_date))
+    return out
 
 
 async def resolve_rfc(
@@ -412,7 +435,7 @@ async def resolve_rfc(
         return []
 
     out = []
-    for num in nums[:2]:
+    for num in nums[:4]:
         meta = await _fetch_json(
             session, RFC_JSON_TMPL.format(num=num), adapter="rfc",
             deadline=deadline, user_agent=user_agent,
@@ -466,7 +489,7 @@ async def resolve_python(
             user_agent=user_agent, cache_key="py_peps",
         )
         if isinstance(peps_data, dict):
-            for num in pep_nums[:2]:
+            for num in pep_nums[:3]:
                 entry = peps_data.get(str(num))
                 if not isinstance(entry, dict):
                     continue
@@ -559,14 +582,19 @@ async def resolve_python(
     return out
 
 
-def _extract_github_repo(query: str) -> tuple[str, str] | None:
-    m = _GH_URL_RE.search(query)
-    if m:
+def _extract_github_repos(query: str, limit: int = 2) -> list[tuple[str, str]]:
+    found: list[tuple[str, str]] = []
+    seen: set[tuple[str, str]] = set()
+    for m in _GH_URL_RE.finditer(query):
         owner, repo = m.group(1), m.group(2).removesuffix(".git")
-        if owner and repo:
-            return owner, repo
+        key = (owner.casefold(), repo.casefold())
+        if owner and repo and key not in seen:
+            seen.add(key)
+            found.append((owner, repo))
+            if len(found) >= limit:
+                return found
     if not _GH_RELEASE_CUE_RE.search(query):
-        return None
+        return found
     for m in _GH_SLASH_RE.finditer(query):
         owner, repo = m.group(1), m.group(2).removesuffix(".git")
         if "." in owner or "." in repo:
@@ -575,8 +603,18 @@ def _extract_github_repo(query: str) -> tuple[str, str] | None:
             continue
         if owner.isdigit() or repo.isdigit():
             continue
-        return owner, repo
-    return None
+        key = (owner.casefold(), repo.casefold())
+        if key not in seen:
+            seen.add(key)
+            found.append((owner, repo))
+            if len(found) >= limit:
+                break
+    return found
+
+
+def _extract_github_repo(query: str) -> tuple[str, str] | None:
+    found = _extract_github_repos(query, limit=1)
+    return found[0] if found else None
 
 
 async def resolve_github_releases(
@@ -588,52 +626,54 @@ async def resolve_github_releases(
     as_date_fn,
     candidate_cls,
 ) -> list[Any]:
-    pair = _extract_github_repo(query)
-    if not pair:
+    pairs = _extract_github_repos(query, limit=2)
+    if not pairs:
         return []
-    owner, repo = pair
-    data = await _fetch_json(
-        session,
-        GITHUB_RELEASES_TMPL.format(owner=owner, repo=repo),
-        adapter="github",
-        deadline=deadline,
-        user_agent=user_agent,
-        accept="application/vnd.github+json",
-    )
-    if not isinstance(data, list) or not data:
-        return []
+    out: list[Any] = []
     allow_pre = bool(_GH_PRERELEASE_CUE_RE.search(query))
     want_tag = re.search(r"\bv?(\d+\.\d+(?:\.\d+)?)\b", query, re.I)
-    expected_prefix = f"https://github.com/{owner}/{repo}/releases".casefold()
 
-    eligible = []
-    for rel in data:
-        if not isinstance(rel, dict) or rel.get("draft"):
+    for owner, repo in pairs:
+        data = await _fetch_json(
+            session,
+            GITHUB_RELEASES_TMPL.format(owner=owner, repo=repo),
+            adapter="github",
+            deadline=deadline,
+            user_agent=user_agent,
+            accept="application/vnd.github+json",
+        )
+        if not isinstance(data, list) or not data:
             continue
-        if rel.get("prerelease") and not allow_pre:
+        expected_prefix = f"https://github.com/{owner}/{repo}/releases".casefold()
+        eligible = []
+        for rel in data:
+            if not isinstance(rel, dict) or rel.get("draft"):
+                continue
+            if rel.get("prerelease") and not allow_pre:
+                continue
+            html_url = str(rel.get("html_url") or "")
+            if not html_url.casefold().startswith(expected_prefix):
+                continue
+            eligible.append(rel)
+        if not eligible:
             continue
-        html_url = str(rel.get("html_url") or "")
-        if not html_url.casefold().startswith(expected_prefix):
-            continue
-        eligible.append(rel)
-    if not eligible:
-        return []
 
-    chosen = eligible[0]
-    if want_tag:
-        needle = want_tag.group(1).casefold()
-        for rel in eligible:
-            tag = str(rel.get("tag_name") or "").casefold().lstrip("v")
-            if tag == needle:
-                chosen = rel
-                break
+        chosen = eligible[0]
+        if want_tag:
+            needle = want_tag.group(1).casefold()
+            for rel in eligible:
+                tag = str(rel.get("tag_name") or "").casefold().lstrip("v")
+                if tag == needle:
+                    chosen = rel
+                    break
 
-    tag_name = str(chosen.get("tag_name") or "")
-    rel_name = str(chosen.get("name") or tag_name or f"{owner}/{repo} release").strip()
-    pub_raw = str(chosen.get("published_at") or "")[:10]
-    pub_date = as_date_fn(pub_raw)
-    summary = f"Official GitHub release {tag_name} for {owner}/{repo} (published {pub_raw})."
-    return [candidate_cls(str(chosen["html_url"]), f"{owner}/{repo} {rel_name}"[:150], summary, pub_date)]
+        tag_name = str(chosen.get("tag_name") or "")
+        rel_name = str(chosen.get("name") or tag_name or f"{owner}/{repo} release").strip()
+        pub_raw = str(chosen.get("published_at") or "")[:10]
+        pub_date = as_date_fn(pub_raw)
+        summary = f"Official GitHub release {tag_name} for {owner}/{repo} (published {pub_raw})."
+        out.append(candidate_cls(str(chosen["html_url"]), f"{owner}/{repo} {rel_name}"[:150], summary, pub_date))
+    return out
 
 
 async def resolve(

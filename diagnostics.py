@@ -80,6 +80,10 @@ def search_outcome(
     tavily_credits: int = 0,
     tavily_reason: str | None = None,
     rrf_used: bool = False,
+    aspects_total: int = 0,
+    aspects_uncovered: int = 0,
+    followups_used: int = 0,
+    diversified: bool = False,
 ):
     """Record strictly allowlisted search execution telemetry without raw queries or URLs."""
     metrics = _current.get()
@@ -103,6 +107,10 @@ def search_outcome(
         tavily_credits=int(max(0, tavily_credits)),
         tavily_reason=safe_tavily,
         rrf_used=bool(rrf_used),
+        aspects_total=int(max(0, aspects_total)),
+        aspects_uncovered=int(max(0, aspects_uncovered)),
+        followups_used=int(max(0, followups_used)),
+        diversified=bool(diversified),
     )
 
 

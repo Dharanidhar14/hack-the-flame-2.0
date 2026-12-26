@@ -963,6 +963,245 @@ def _is_weak_discovery(query: str, leads: list[Candidate]) -> bool:
     return best_overlap < min(2, len(terms))
 
 
+MAX_FOLLOWUP_SEARCHES = 2
+MAX_ASPECTS = 4
+
+_DOC_ID_RE = re.compile(
+    r"\b(?:rfc[\s-]?\d{3,5}|pep[\s-]?\d{1,4}|(?:form\s+)?(?:10-[kq](?:/a)?|8-k|20-f|40-f|def\s*14a|s-1)|"
+    r"iso[\s-]?\d{3,6}|cve-\d{4}-\d{4,7}|fips[\s-]?\d{2,4}|nist\s+sp\s+\d+-\d+)\b",
+    re.I,
+)
+_CLAUSE_SPLIT_RE = re.compile(
+    r"\s*(?:;|\bversus\b|\bvs\.?\b|\bcompared\s+(?:to|with)\b|\bfollow(?:ed)?\s+by\b|\bthen\b|\bwhereas\b|\bwhile\b|,\s+and\s+|\band\b)\s*",
+    re.I,
+)
+_GENERIC_ENTITY_HEADS = frozenset({
+    "compare", "contrast", "what", "which", "when", "where", "who", "how", "why",
+    "from", "per", "give", "list", "show", "find", "explain", "according", "does",
+    "tell", "return", "both", "each", "between", "under", "using", "latest", "current",
+    "first", "second", "third", "official", "section", "part", "chapter", "form",
+    "table", "page", "report", "document", "total", "property", "status", "release",
+    "releases", "version", "versions", "policy", "guide", "manual", "reference",
+    "specification", "standard", "standards", "overview", "summary", "role",
+    "rfc", "pep", "iso", "cve", "fips", "nist", "http", "https", "api", "sdk",
+    "and", "the", "for", "with", "into", "over", "after", "before", "about",
+})
+_DERIVATIVE_PATH_RE = re.compile(
+    r"/(?:blog|blogs|news|press|articles?|posts?|tutorials?|wiki|questions?|forum|"
+    r"discuss|summary|summaries|cheat-?sheets?|explainers?|recap|roundup|explained)/",
+    re.I,
+)
+_DERIVATIVE_TITLE_RE = re.compile(
+    r"\b(?:summary|cheat\s*sheet|explained|tl;?dr|overview\s+of|beginners?\s+guide|"
+    r"facts\s+and\s+case\s+summary|roundup|tutorial)\b",
+    re.I,
+)
+_TERTIARY_HOSTS = frozenset({
+    "stackoverflow.com", "stackexchange.com", "reddit.com", "quora.com",
+    "medium.com", "dev.to", "geeksforgeeks.org", "w3schools.com",
+    "wikipedia.org", "investopedia.com", "tutorialspoint.com",
+})
+_PRIMARY_PATH_RE = re.compile(
+    r"/(?:rfc|standards?|specs?|specifications?|regulations?|research|edgar|archives|"
+    r"supremecourt/text|statutes?|versions?|releases?|changelog|pep-\d+|manual|"
+    r"reference|docs?|tr)/",
+    re.I,
+)
+
+
+@dataclass
+class Aspect:
+    label: str
+    query_text: str
+    terms: set[str]
+    doc_ids: set[str]
+    kind: str  # "doc_id" | "entity" | "clause"
+
+
+def _norm_doc_id(raw: str) -> str:
+    return re.sub(r"[^a-z0-9]+", "", raw.casefold())
+
+
+def _extract_doc_ids(text: str) -> set[str]:
+    return {_norm_doc_id(m) for m in _DOC_ID_RE.findall(text)}
+
+
+def _extract_entities(query: str) -> list[str]:
+    """Extract all distinct capitalized multi-word or distinctive entity phrases from query."""
+    found: list[str] = []
+    seen: set[str] = set()
+    for match in re.finditer(r"\b[A-Z][\w-]*(?:\s+[A-Z][\w-]*)*", query):
+        parts = [
+            p for p in match.group(0).split()
+            if p.casefold() not in STOP
+            and not YEAR.fullmatch(p)
+            and not VERSION.fullmatch(p)
+        ]
+        while parts and parts[0].casefold() in _GENERIC_ENTITY_HEADS:
+            parts.pop(0)
+        if not parts:
+            continue
+        phrase = " ".join(parts)
+        norm = phrase.casefold()
+        if len(norm) < 3 or norm in seen or _DOC_ID_RE.fullmatch(phrase):
+            continue
+        seen.add(norm)
+        found.append(phrase)
+    return found
+
+
+def extract_aspects(query: str) -> list[Aspect]:
+    """Extract explicit document identifiers, entities, and independent query clauses (max 4)."""
+    aspects: list[Aspect] = []
+    seen_terms: list[set[str]] = []
+
+    def _add(label: str, query_text: str, terms: set[str], doc_ids: set[str], kind: str) -> None:
+        if not terms and not doc_ids:
+            return
+        for prev in seen_terms:
+            if prev == terms or (terms and len(terms - prev) == 0 and len(prev) <= len(terms) + 1):
+                return
+        seen_terms.append(set(terms))
+        aspects.append(Aspect(label[:80], query_text[:120], terms, doc_ids, kind))
+
+    # 1. Explicit document identifiers (RFC, PEP, SEC Form, ISO, CVE, FIPS, NIST SP).
+    raw_doc_ids = _DOC_ID_RE.findall(query)
+    if len(raw_doc_ids) >= 2:
+        for raw_id in raw_doc_ids[:MAX_ASPECTS]:
+            nid = _norm_doc_id(raw_id)
+            _add(raw_id, raw_id, topic_words(raw_id), {nid}, "doc_id")
+        if len(aspects) >= 2:
+            return aspects[:MAX_ASPECTS]
+        aspects.clear()
+        seen_terms.clear()
+
+    # 2. Explicit GitHub owner/repo pairs when multiple are named.
+    gh_pairs = official._extract_github_repos(query, limit=2)
+    if len(gh_pairs) >= 2:
+        for owner, repo in gh_pairs:
+            label = f"{owner}/{repo}"
+            _add(label, f"{label} release", topic_words(label), set(), "entity")
+        if len(aspects) >= 2:
+            return aspects[:MAX_ASPECTS]
+
+    # 3. Independent clauses (comparisons, multi-hop chains, paired questions).
+    clauses = [c.strip(" ,;?.") for c in _CLAUSE_SPLIT_RE.split(query) if c.strip(" ,;?.")]
+    if len(clauses) >= 2:
+        clause_aspects: list[tuple[str, set[str], set[str]]] = []
+        for cl in clauses:
+            t = topic_words(cl) - _GENERIC_ENTITY_HEADS
+            dids = _extract_doc_ids(cl)
+            for owner, repo in official._extract_github_repos(cl, limit=2):
+                dids.add(_norm_doc_id(f"{owner}/{repo}"))
+            if len(t) >= 2 or dids:
+                clause_aspects.append((cl, topic_words(cl), dids))
+        if len(clause_aspects) >= 2:
+            for cl, t, dids in clause_aspects[:MAX_ASPECTS]:
+                _add(cl, cl, t, dids, "clause")
+            if len(aspects) >= 2:
+                return aspects[:MAX_ASPECTS]
+
+    # 4. Multiple distinct capitalized entities (skip when a single RFC/PEP doc's section title capitalizes words).
+    if len(raw_doc_ids) == 1 and re.match(r"^(?:rfc|pep|iso|cve|fips|nist)", raw_doc_ids[0], re.I):
+        return []
+    entities = _extract_entities(query)
+    if len(entities) >= 2:
+        ent_terms = set().union(*(topic_words(e) for e in entities))
+        shared = [w for w in re.findall(r"[A-Za-z0-9-]+", query) if topic_words(w) and not (topic_words(w) <= ent_terms)]
+        shared_tail = " ".join(shared[:3])
+        for ent in entities[:MAX_ASPECTS]:
+            qtext = f"{ent} {shared_tail}".strip() if shared_tail else ent
+            _add(ent, qtext, topic_words(ent), set(), "entity")
+
+    return aspects[:MAX_ASPECTS]
+
+
+def _host_is_tertiary(host: str) -> bool:
+    h = (host or "").lower().rstrip(".")
+    return any(h == th or h.endswith("." + th) for th in _TERTIARY_HOSTS)
+
+
+def _is_derivative_summary(url: URL, title: str, text: str = "") -> bool:
+    if _host_is_tertiary(url.host or ""):
+        return True
+    if _DERIVATIVE_PATH_RE.search(url.path or ""):
+        return True
+    if _DERIVATIVE_TITLE_RE.search(title or ""):
+        return True
+    return False
+
+
+def _is_primary_authority(url: URL, *, primary_host: bool, trust: float) -> bool:
+    host = (url.host or "").lower().rstrip(".")
+    if primary_host:
+        return True
+    if host.endswith((".gov", ".edu", ".gov.uk", ".ac.uk", ".int")):
+        return True
+    if host.startswith(("docs.", "developer.", "support.", "devguide.", "investor.", "ir.", "peps.", "specs.", "standards.")):
+        return True
+    if _PRIMARY_PATH_RE.search(url.path or "") and not _is_derivative_summary(url, ""):
+        return True
+    return trust >= 0.72 and not _is_derivative_summary(url, "")
+
+
+_COVERAGE_STOP = frozenset({
+    "latest", "current", "recent", "newest", "official", "recommended",
+    "recommendation", "compare", "find", "identify", "give", "show", "what",
+    "which", "schedule", "summary", "overview",
+})
+
+
+def _stem_token(tok: str) -> str:
+    if len(tok) > 4 and tok.endswith("ies"):
+        return tok[:-3] + "y"
+    if len(tok) > 3 and tok.endswith("s") and not tok.endswith(("ss", "us", "is")):
+        return tok[:-1]
+    return tok
+
+
+def _stem_set(terms: set[str]) -> set[str]:
+    return {_stem_token(t) for t in terms}
+
+
+def _candidate_covers_aspect(
+    aspect: Aspect,
+    candidate: Candidate,
+    page: Page | None = None,
+    evidence_text: str = "",
+) -> bool:
+    url = URL(candidate.url)
+    title = page.title if page and page.title else candidate.title
+    label = f"{title} {candidate.title} {unquote(url.path).replace('_', ' ').replace('-', ' ')} {url.host}"
+    hay = f"{label} {evidence_text}" if page is not None else f"{label} {candidate.summary}"
+    if aspect.doc_ids:
+        hay_norm = _norm_doc_id(hay)
+        return all(did in hay_norm for did in aspect.doc_ids)
+    core_terms = {t for t in aspect.terms if t not in _COVERAGE_STOP} or aspect.terms
+    stemmed_asp = _stem_set(core_terms)
+    stemmed_hay = _stem_set(topic_words(hay))
+    overlap = len(stemmed_asp & stemmed_hay)
+    needed = 1 if len(stemmed_asp) <= 1 else max(2, (len(stemmed_asp) + 1) // 2)
+    return overlap >= min(needed, len(stemmed_asp))
+
+
+def _uncovered_aspects_for_leads(aspects: list[Aspect], leads: list[Candidate]) -> list[Aspect]:
+    if not aspects:
+        return []
+    return [a for a in aspects if not any(_candidate_covers_aspect(a, c) for c in leads)]
+
+
+def _aspect_coverage_indices(
+    aspects: list[Aspect],
+    candidate: Candidate,
+    page: Page | None,
+    evidence_text: str,
+) -> set[int]:
+    return {
+        idx for idx, asp in enumerate(aspects)
+        if _candidate_covers_aspect(asp, candidate, page=page, evidence_text=evidence_text)
+    }
+
+
 def _record_diag(
     report: _ProviderReport,
     reason: str,
@@ -975,6 +1214,10 @@ def _record_diag(
     tavily_credits: int = 0,
     tavily_reason: str | None = None,
     rrf_used: bool = False,
+    aspects_total: int = 0,
+    aspects_uncovered: int = 0,
+    followups_used: int = 0,
+    diversified: bool = False,
 ) -> None:
     active, queued = _SEARCH_POOL.snapshot()
     diagnostics.search_outcome(
@@ -993,6 +1236,10 @@ def _record_diag(
         tavily_credits=tavily_credits,
         tavily_reason=tavily_reason,
         rrf_used=rrf_used,
+        aspects_total=aspects_total,
+        aspects_uncovered=aspects_uncovered,
+        followups_used=followups_used,
+        diversified=diversified,
     )
 
 
@@ -1090,9 +1337,12 @@ async def discover_public(
     session: aiohttp.ClientSession | None = None,
     official_leads: list[Candidate] | None = None,
     official_sources: int = 0,
+    aspects: list[Aspect] | None = None,
+    uncovered_aspects: list[Aspect] | None = None,
 ) -> list[Candidate]:
     now = time.monotonic()
     disc_deadline = now + DISCOVERY_BUDGET_SECONDS if deadline is None else min(deadline, now + DISCOVERY_BUDGET_SECONDS)
+    eff_aspects = aspects if aspects is not None else extract_aspects(query)
     weighted_pools: list[tuple[float, list[Candidate]]] = []
     if official_leads:
         weighted_pools.append((RRF_WEIGHTS["official"], list(official_leads)))
@@ -1101,6 +1351,7 @@ async def discover_public(
     errors: list[str] = []
     saw_empty = False
     fallback_used = False
+    followups_used = 0
     tavily_attempted = 0
     tavily_credits = 0
     tavily_reason: str | None = None
@@ -1130,38 +1381,58 @@ async def discover_public(
         elif t_resp.reason not in {"disabled", "privacy_skip"}:
             errors.append(t_resp.reason)
 
-        # Bounded Apollo-style single alternative decomposition via Tavily only if initial results are weak.
-        remaining_tav = disc_deadline - time.monotonic()
-        if (
-            _is_weak_discovery(query, tavily_leads)
-            and remaining_tav >= MIN_FALLBACK_SECONDS
-            and t_resp.reason in {"ok", "empty"}
-            and tavily.credits_remaining() >= 1
-        ):
-            alt_q = relaxed_query(query, {" ".join(query.casefold().split())})
+        # Bounded follow-up searches (max 2 total) for uncovered aspects or weak initial discovery.
+        cur_leads = rrf_fuse(weighted_pools) if weighted_pools else []
+        pending_aspects = (
+            list(uncovered_aspects)
+            if uncovered_aspects is not None and not tavily_leads
+            else _uncovered_aspects_for_leads(eff_aspects, cur_leads)
+        )
+        followup_queries: list[str] = []
+        seen_norm = {" ".join(query.casefold().split())}
+        for asp in pending_aspects:
+            aq = asp.query_text.strip()
+            norm_aq = " ".join(aq.casefold().split())
+            if aq and norm_aq not in seen_norm:
+                seen_norm.add(norm_aq)
+                followup_queries.append(aq)
+            if len(followup_queries) >= MAX_FOLLOWUP_SEARCHES:
+                break
+        if not followup_queries and _is_weak_discovery(query, tavily_leads):
+            alt_q = relaxed_query(query, seen_norm)
             if not alt_q and hint and not words(hint) <= words(query):
                 alt_q = f"{query} {hint}"
             if alt_q:
-                fallback_used = True
-                tavily_attempted += 1
-                t_resp2 = await tavily.search(
-                    session,
-                    alt_q,
-                    deadline=min(disc_deadline, time.monotonic() + 3.5),
-                    user_agent=_search_user_agent(),
-                    as_date_fn=as_date,
-                )
-                tavily_credits += t_resp2.credits
-                if t_resp2.rows:
-                    alt_leads = candidates(t_resp2.rows, "")
-                    if alt_leads:
-                        weighted_pools.append((RRF_WEIGHTS["decomposition"], alt_leads))
-                        tavily_leads = rrf_fuse(weighted_pools)
+                followup_queries.append(alt_q)
 
-    # Return early if Tavily produced strong candidates without stalling on DDGS.
-    if tavily_leads and not _is_weak_discovery(query, tavily_leads):
+        for fq in followup_queries:
+            if followups_used >= MAX_FOLLOWUP_SEARCHES:
+                break
+            remaining_tav = disc_deadline - time.monotonic()
+            if remaining_tav < MIN_FALLBACK_SECONDS or t_resp.reason not in {"ok", "empty"} or tavily.credits_remaining() < 1:
+                break
+            fallback_used = True
+            followups_used += 1
+            tavily_attempted += 1
+            t_resp2 = await tavily.search(
+                session,
+                fq,
+                deadline=min(disc_deadline, time.monotonic() + 3.5),
+                user_agent=_search_user_agent(),
+                as_date_fn=as_date,
+            )
+            tavily_credits += t_resp2.credits
+            if t_resp2.rows:
+                alt_leads = candidates(t_resp2.rows, "")
+                if alt_leads:
+                    weighted_pools.append((RRF_WEIGHTS["decomposition"], alt_leads))
+                    tavily_leads = rrf_fuse(weighted_pools)
+
+    # Return early if Tavily produced strong candidates covering all extracted aspects.
+    fused_tav = rrf_fuse(weighted_pools) if len(weighted_pools) > 1 else tavily_leads
+    uncovered_after_tav = _uncovered_aspects_for_leads(eff_aspects, fused_tav)
+    if tavily_leads and not _is_weak_discovery(query, fused_tav) and not uncovered_after_tav:
         rrf_used = len(weighted_pools) > 1
-        fused = rrf_fuse(weighted_pools) if rrf_used else _merge_candidates([tavily_leads])
         _record_diag(
             report,
             "ok",
@@ -1173,10 +1444,13 @@ async def discover_public(
             tavily_credits=tavily_credits,
             tavily_reason=tavily_reason,
             rrf_used=rrf_used,
+            aspects_total=len(eff_aspects),
+            aspects_uncovered=0,
+            followups_used=followups_used,
         )
-        return fused
+        return fused_tav
 
-    # 2. Preserve DDGS fallback when Tavily is disabled, fails, or returns weak/empty candidates.
+    # 2. Preserve DDGS fallback when Tavily is disabled, fails, returns weak results, or leaves aspects uncovered.
     remaining_ddgs = disc_deadline - time.monotonic()
     if remaining_ddgs >= 0.5:
         queries = [query]
@@ -1193,21 +1467,39 @@ async def discover_public(
         saw_empty = saw_empty or ddgs_empty
         leads_so_far = rrf_fuse(weighted_pools) if len(weighted_pools) > 1 else _merge_candidates(pools)
 
-        # At most one compact relaxed fallback when initial discovery is weak and sufficient time remains.
-        remaining = disc_deadline - time.monotonic()
+        # At most MAX_FOLLOWUP_SEARCHES total bounded follow-ups for uncovered aspects (or one relaxed retry).
         all_cooled_down = report.attempted == 0 and report.cooldown_skips > 0 and not ddgs_empty and not pools
         if (
-            not fallback_used
-            and _is_weak_discovery(query, leads_so_far)
-            and remaining >= MIN_FALLBACK_SECONDS
+            followups_used < MAX_FOLLOWUP_SEARCHES
             and not all_cooled_down
             and "overloaded" not in ddgs_errors
             and "rate_limited" not in ddgs_errors
         ):
-            alt = relaxed_query(query, seen_queries)
-            if alt:
+            rem_budget = MAX_FOLLOWUP_SEARCHES - followups_used
+            target_aspects = (
+                list(uncovered_aspects)
+                if uncovered_aspects is not None and not leads_so_far
+                else _uncovered_aspects_for_leads(eff_aspects, leads_so_far)
+            )
+            fb_queries: list[str] = []
+            for asp in target_aspects:
+                aq = asp.query_text.strip()
+                norm_aq = " ".join(aq.casefold().split())
+                if aq and norm_aq not in seen_queries:
+                    seen_queries.add(norm_aq)
+                    fb_queries.append(aq)
+                if len(fb_queries) >= rem_budget:
+                    break
+            if not fb_queries and not fallback_used and _is_weak_discovery(query, leads_so_far):
+                alt = relaxed_query(query, seen_queries)
+                if alt:
+                    fb_queries.append(alt)
+
+            remaining = disc_deadline - time.monotonic()
+            if fb_queries and remaining >= MIN_FALLBACK_SECONDS:
                 fallback_used = True
-                fb_pools, fb_errors, fb_empty = await _run_query_batch([alt], disc_deadline, report)
+                followups_used += len(fb_queries)
+                fb_pools, fb_errors, fb_empty = await _run_query_batch(fb_queries, disc_deadline, report)
                 for p in fb_pools:
                     weighted_pools.append((RRF_WEIGHTS["decomposition"], p))
                 errors.extend(fb_errors)
@@ -1215,6 +1507,7 @@ async def discover_public(
 
     rrf_used = len(weighted_pools) > 1
     leads = rrf_fuse(weighted_pools) if rrf_used else _merge_candidates([p for _, p in weighted_pools])
+    uncovered_final = _uncovered_aspects_for_leads(eff_aspects, leads)
     partial = bool(errors or report.failed or report.cooldown_skips)
     if leads:
         _record_diag(
@@ -1228,6 +1521,9 @@ async def discover_public(
             tavily_credits=tavily_credits,
             tavily_reason=tavily_reason,
             rrf_used=rrf_used,
+            aspects_total=len(eff_aspects),
+            aspects_uncovered=len(uncovered_final),
+            followups_used=followups_used,
         )
         return leads
     if saw_empty and not errors and not report.failed:
@@ -1242,6 +1538,9 @@ async def discover_public(
             tavily_credits=tavily_credits,
             tavily_reason=tavily_reason,
             rrf_used=False,
+            aspects_total=len(eff_aspects),
+            aspects_uncovered=len(uncovered_final),
+            followups_used=followups_used,
         )
         return []
     reason = _pick_error_reason(errors or report.errors)
@@ -1256,6 +1555,9 @@ async def discover_public(
         tavily_credits=tavily_credits,
         tavily_reason=tavily_reason,
         rrf_used=False,
+        aspects_total=len(eff_aspects),
+        aspects_uncovered=len(uncovered_final),
+        followups_used=followups_used,
     )
     raise _error_for_reason(reason)
 
@@ -1264,8 +1566,8 @@ def source_trust(url: URL, text: str, verified: bool) -> float:
     trust = 0.43 if url.scheme == "https" else 0.32
     if url.host.endswith((".gov", ".edu", ".gov.uk", ".ac.uk", ".int")):
         trust += 0.22
-    if url.host.startswith(("docs.", "developer.", "support.", "devguide.", "investor.", "ir.")) or re.search(
-        r"/(docs?|reference|manual|standards|regulations|research|support|edgar|rfc|versions?|release)/",
+    if url.host.startswith(("docs.", "developer.", "support.", "devguide.", "investor.", "ir.", "peps.", "specs.", "standards.")) or re.search(
+        r"/(docs?|reference|manual|standards?|specs?|specifications?|regulations?|research|support|edgar|archives|rfc|versions?|releases?|changelog|tr|statutes?|supremecourt/text)/",
         url.path, re.I,
     ):
         trust += 0.14
@@ -1367,15 +1669,25 @@ def priority(item: Candidate, topic: Topic, role: set[str], query: str = "") -> 
     label = f"{item.title} {unquote(url.path).replace('_', ' ')} {url.host}"
     tokens = topic_words(label)
     summary = topic_words(item.summary)
+    trust = source_trust(url, item.title + " " + item.summary, False)
+    primary = host_match(url, topic)
     score = len(tokens & topic.terms) + 0.5 * len((summary - tokens) & topic.terms)
     score += min(3, len((tokens | summary) & role))
-    score += 2 * source_trust(url, item.title + " " + item.summary, False)
-    score += 1.2 * host_match(url, topic)
+    score += 2 * trust
+    score += 1.2 * primary
     if query:
         if _exact_host_match(url, query):
             score += 1.6
         elif _explicit_host_match(url, query):
             score += 0.6
+        q_doc_ids = _extract_doc_ids(query)
+        if q_doc_ids:
+            label_norm = _norm_doc_id(label)
+            score += 0.7 * sum(1 for did in q_doc_ids if did in label_norm)
+    if _is_derivative_summary(url, item.title, item.summary) and not primary:
+        score -= 0.9
+    elif _is_primary_authority(url, primary_host=primary, trust=trust):
+        score += 0.6
     if _is_link_hub(url, item.title):
         score -= 1.2
     return score + topic.match(label)
@@ -1419,7 +1731,8 @@ def excerpt(passage: Passage, terms: set[str]) -> str:
 
 def rank(candidate: Candidate, page: Page | None, topic: Topic, role: set[str],
          today: date, max_age: int | None, *, role_discovery: bool = False,
-         query: str = "") -> tuple[float, dict] | None:
+         query: str = "", is_official: bool = False,
+         aspects: list[Aspect] | None = None) -> tuple[float, dict] | None:
     terms = topic.terms
     url = web_url(candidate.url)
     title = page.title if page and page.title else candidate.title
@@ -1463,13 +1776,32 @@ def rank(candidate: Candidate, page: Page | None, topic: Topic, role: set[str],
             best, best_score, best_terms = passage, score, local
 
     coverage = len(terms & (context | best_terms)) / len(terms)
+    support = len(terms & best_terms) / len(terms)
+    # On multi-aspect queries, evaluate coverage/support against the best-matching aspect too
+    # so a primary source covering 100% of one required aspect is not dropped or stripped of `best`.
+    eff_aspects = aspects if aspects is not None else (extract_aspects(query) if query else [])
+    if len(eff_aspects) >= 2:
+        cand_label_norm = _norm_doc_id(f"{label} {candidate.title}")
+        best_terms_norm = _norm_doc_id(" ".join(best_terms))
+        for asp in eff_aspects:
+            asp_terms = {t for t in asp.terms if t not in _COVERAGE_STOP} or asp.terms
+            if not asp_terms:
+                continue
+            if asp.doc_ids and not all(did in cand_label_norm or did in best_terms_norm for did in asp.doc_ids):
+                continue
+            s_asp = _stem_set(asp_terms)
+            asp_cov = len(s_asp & _stem_set(context | best_terms)) / len(s_asp)
+            asp_sup = len(s_asp & _stem_set(best_terms)) / len(s_asp)
+            if asp_cov > coverage:
+                coverage = asp_cov
+            if asp_sup > support:
+                support = asp_sup
     if coverage < 0.25:
         return None
-    support = len(terms & best_terms) / len(terms)
     if support < 0.3 and not (role & best_terms or terms <= context | best_terms):
         best = None
         support = 0
-    if not best and len(terms & context) / len(terms) < 0.25:
+    if not best and len(terms & context) / len(terms) < 0.25 and coverage < 0.5:
         return None
 
     replaced = bool(REPLACED.search(title)) or bool(page and page.replaced)
@@ -1478,23 +1810,44 @@ def rank(candidate: Candidate, page: Page | None, topic: Topic, role: set[str],
     if primary:
         trust = min(1.0, round(trust + 0.2, 2))
     evidence = best.context if best else ""
+    derivative = _is_derivative_summary(url, title, candidate.summary)
+    authoritative = _is_primary_authority(url, primary_host=primary, trust=trust)
     score = 3 * coverage + support + 2 * trust + 0.8 * bool(best)
     score += 0.85 * primary + 0.6 * len(covered) / len(terms)
     score += topic.match(label + " " + evidence)
     score += 1.1 * bool(best and re.search(r"\d", best.text))
-    score += 0.65 * min(3, len(role & (context | best_terms)))
-    if role_discovery and best and role & best_terms:
-        score += 0.6
+    body_role_hits = len(role & best_terms)
+    title_role_hits = len(role & (context - best_terms))
+    score += 0.8 * min(3, body_role_hits) + 0.3 * min(2, title_role_hits)
+    if role_discovery and best and body_role_hits:
+        score += 0.75
+    if best and authoritative and not derivative:
+        # Prefer primary documents over derivative summaries when evidence relevance is comparable.
+        score += 0.95
+    elif derivative and not primary:
+        score -= 0.9
+    if is_official and not derivative:
+        score += 1.2
     if query:
         if _exact_host_match(url, query):
             score += 1.0
         elif _explicit_host_match(url, query):
             score += 0.35
+        q_doc_ids = _extract_doc_ids(query)
+        if q_doc_ids:
+            hay_norm = _norm_doc_id(f"{label} {evidence}")
+            hits_id = sum(1 for did in q_doc_ids if did in hay_norm)
+            if hits_id:
+                score += 0.8 * min(2, hits_id)
+            elif best:
+                score -= 0.4
     if _is_link_hub(url, title, page, has_evidence=bool(best and re.search(r"\d", best.text))):
         score -= 1.2
     if age is not None:
         recency = 0.9 / (1 + age / 365)
         if not primary and trust < 0.7:
+            recency *= 0.5
+        if derivative and not primary:
             recency *= 0.5
         score += recency
 
@@ -1528,7 +1881,14 @@ def version_info(title: str, url: URL):
     return None, ()
 
 
-def order_results(query: str, topic: Topic, ranked: list[tuple[float, dict, Page | None]]) -> list[dict]:
+def order_results(
+    query: str,
+    topic: Topic,
+    ranked: list[tuple[float, dict, Page | None]],
+    *,
+    aspects: list[Aspect] | None = None,
+    hit_aspect_map: dict[URL, set[int]] | None = None,
+) -> list[dict]:
     history = bool(re.search(r"\b(?:historical|archived|superseded|previous versions?)\b", query, re.I))
     newest = {}
     eligible = []
@@ -1557,10 +1917,53 @@ def order_results(query: str, topic: Topic, ranked: list[tuple[float, dict, Page
         stale = (older or replaced) and not (history or requested)
         results.append(((not stale, score), hit, target))
     results.sort(key=lambda pair: pair[0], reverse=True)
-    unique = {}
-    for _, hit, target in results:
-        unique.setdefault(source_key(URL(target)), hit)
-    return list(unique.values())[:10]
+
+    deduped: list[tuple[tuple[bool, float], dict, URL]] = []
+    seen_keys: set[URL] = set()
+    for key_score, hit, target in results:
+        sk = source_key(URL(target))
+        if sk in seen_keys:
+            continue
+        seen_keys.add(sk)
+        deduped.append((key_score, hit, sk))
+
+    if len(deduped) <= 1 or not aspects or len(aspects) < 2 or not hit_aspect_map:
+        return [item[1] for item in deduped[:10]]
+
+    # Diversify top 3 by marginal aspect/evidence coverage without demoting the #1 primary hit.
+    chosen: list[tuple[tuple[bool, float], dict, URL]] = [deduped[0]]
+    remaining = deduped[1:]
+    covered: set[int] = set(hit_aspect_map.get(deduped[0][2], set()))
+    used_hosts: set[str] = {(URL(deduped[0][1]["url"]).host or "").lower()}
+    top_not_stale, top_score = deduped[0][0]
+
+    while len(chosen) < 3 and remaining:
+        best_idx = 0
+        best_rank_key = None
+        for idx, entry in enumerate(remaining):
+            (not_stale, sc), hit, sk = entry
+            asp_set = hit_aspect_map.get(sk, set())
+            new_cov = len(asp_set - covered) if not_stale == top_not_stale else 0
+            host = (URL(hit["url"]).host or "").lower()
+            is_verified = not hit["why"].startswith(("Title or URL match only.", "Listing only, page unverified."))
+            competitive = (
+                sc >= top_score * 0.45
+                or (new_cov > 0 and is_verified and sc >= top_score * 0.30)
+            )
+            promote = bool(new_cov > 0 and competitive)
+            novel_host = int(host not in used_hosts)
+            # Slot priority: (1) non-stale, (2) covers new aspect competitively, (3) score (+ mild host diversity tie-break).
+            rank_key = (not_stale, promote, new_cov if promote else 0, round(sc + (0.25 if novel_host else 0.0), 4))
+            if best_rank_key is None or rank_key > best_rank_key:
+                best_rank_key = rank_key
+                best_idx = idx
+        picked = remaining.pop(best_idx)
+        chosen.append(picked)
+        covered.update(hit_aspect_map.get(picked[2], set()))
+        used_hosts.add((URL(picked[1]["url"]).host or "").lower())
+
+    ordered = chosen + remaining
+    return [item[1] for item in ordered[:10]]
 
 
 _ORIG_DOWNLOAD = download
@@ -1588,15 +1991,40 @@ async def fetch_page(session, candidate: Candidate, account, *, deadline: float 
         return None
 
 
-def rerank(query, topic, role, max_age, role_discovery, leads, pages):
+def rerank(
+    query,
+    topic,
+    role,
+    max_age,
+    role_discovery,
+    leads,
+    pages,
+    *,
+    aspects: list[Aspect] | None = None,
+    official_keys: set[URL] | None = None,
+):
     today = datetime.now(timezone.utc).date()
+    eff_aspects = aspects if aspects is not None else extract_aspects(query)
+    off_set = official_keys or set()
     ranked = []
+    hit_aspect_map: dict[URL, set[int]] = {}
     for candidate, page in zip(leads, pages):
-        result = rank(candidate, page, topic, role, today, max_age,
-                      role_discovery=role_discovery, query=query)
+        ck = source_key(URL(candidate.url))
+        result = rank(
+            candidate, page, topic, role, today, max_age,
+            role_discovery=role_discovery, query=query, is_official=(ck in off_set),
+            aspects=eff_aspects,
+        )
         if result:
             ranked.append((*result, page))
-    return {"results": order_results(query, topic, ranked)}
+            if len(eff_aspects) >= 2:
+                target = page.final_url if page and page.final_url else result[1]["url"]
+                sk = source_key(URL(target))
+                ev_text = result[1]["why"]
+                if page is not None:
+                    ev_text = ev_text + " " + " ".join(p.text[:160] for p in page.passages[:12])
+                hit_aspect_map[sk] = _aspect_coverage_indices(eff_aspects, candidate, page, ev_text)
+    return {"results": order_results(query, topic, ranked, aspects=eff_aspects, hit_aspect_map=hit_aspect_map)}
 
 
 async def find(request: dict) -> dict:
@@ -1613,7 +2041,9 @@ async def find(request: dict) -> dict:
     connector = aiohttp.TCPConnector(ssl=_ssl_context(), socket_factory=public_socket, limit=10)
     async with aiohttp.ClientSession(connector=connector, cookie_jar=aiohttp.DummyCookieJar()) as session:
         site = None
-        prefetched: dict[URL, Page | None] = {}
+        prefetched: dict[URL, Page] = {}
+        official_keys: set[URL] = set()
+        off_leads: list[Candidate] = []
         if source:
             try:
                 address = search_address(source["search_url"], query)
@@ -1636,6 +2066,7 @@ async def find(request: dict) -> dict:
                 diagnostics.search_outcome(reason="transport_error")
                 raise SearchError("blocked", "Could not read the supplied search source.", reason="transport_error") from exc
         else:
+            aspects = extract_aspects(query)
             off_leads: list[Candidate] = []
             off_used: list[str] = []
             off_deadline = min(deadline - 5.0, time.monotonic() + 4.5)
@@ -1648,32 +2079,50 @@ async def find(request: dict) -> dict:
                     as_date_fn=as_date,
                     candidate_cls=Candidate,
                 )
-            # Verify official candidates first; do NOT stop early if they lack substantive evidence.
+            # Verify official candidates first; do NOT stop early if any requested aspect remains uncovered.
             official_sufficient = False
+            uncovered_official: list[Aspect] = list(aspects)
             if off_leads:
                 off_leads = _merge_candidates([off_leads])
-                off_fetch_deadline = max(time.monotonic() + 0.5, min(deadline - 4.0, time.monotonic() + 4.0))
+                official_keys = {source_key(URL(c.url)) for c in off_leads}
+                off_fetch_deadline = max(time.monotonic() + 0.5, min(deadline - 4.0, time.monotonic() + 5.5))
                 off_pages = await asyncio.gather(*(
                     fetch_page(session, lead, None, deadline=off_fetch_deadline)
                     for lead in off_leads
                 ))
                 today = datetime.now(timezone.utc).date()
+                covered_idx: set[int] = set()
+                any_substantive = False
                 for lead, page in zip(off_leads, off_pages):
-                    prefetched[source_key(URL(lead.url))] = page
+                    # Never cache None from a shorter prefetch timeout so page_deadline can retry.
+                    if page is not None:
+                        prefetched[source_key(URL(lead.url))] = page
                     ranked_item = rank(
                         lead, page, topic, role, today, max_age,
-                        role_discovery=False, query=query,
+                        role_discovery=False, query=query, is_official=True,
+                        aspects=aspects,
                     )
                     if ranked_item and page is not None and not ranked_item[1]["why"].startswith(
                         ("Title or URL match only.", "Listing only, page unverified.")
                     ):
-                        official_sufficient = True
+                        any_substantive = True
+                        if aspects:
+                            ev_text = ranked_item[1]["why"] + " " + " ".join(p.text[:160] for p in page.passages[:12])
+                            covered_idx.update(_aspect_coverage_indices(aspects, lead, page, ev_text))
+                if len(aspects) >= 2:
+                    uncovered_official = [a for i, a in enumerate(aspects) if i not in covered_idx]
+                    official_sufficient = any_substantive and not uncovered_official
+                else:
+                    official_sufficient = any_substantive
+                    uncovered_official = [] if official_sufficient else list(aspects)
                 if official_sufficient:
                     leads = off_leads
                     diagnostics.search_outcome(
                         reason="ok",
                         official_hits=len(leads),
                         official_sources=len(off_used),
+                        aspects_total=len(aspects),
+                        aspects_uncovered=0,
                     )
             if not official_sufficient:
                 disc_deadline = min(deadline - 4.5, time.monotonic() + DISCOVERY_BUDGET_SECONDS)
@@ -1688,6 +2137,10 @@ async def find(request: dict) -> dict:
                         extra_kw["official_leads"] = off_leads
                     if "official_sources" in sig_params:
                         extra_kw["official_sources"] = len(off_used)
+                    if "aspects" in sig_params:
+                        extra_kw["aspects"] = aspects
+                    if "uncovered_aspects" in sig_params:
+                        extra_kw["uncovered_aspects"] = uncovered_official
                     leads = await discover_public(
                         query,
                         hint,
@@ -1703,7 +2156,13 @@ async def find(request: dict) -> dict:
 
         leads.sort(key=lambda item: priority(item, topic, role, query), reverse=True)
         candidate_count = len(leads)
-        leads = leads[:14]
+        if official_keys:
+            # Reserve slots for explicitly resolved official documents so noisy DDGS hits cannot evict them.
+            pinned = [item for item in leads if source_key(URL(item.url)) in official_keys]
+            others = [item for item in leads if source_key(URL(item.url)) not in official_keys]
+            leads = (pinned + others)[:14]
+        else:
+            leads = leads[:14]
         page_deadline = max(time.monotonic() + 0.5, deadline - 1.5)
         to_fetch = []
         fetch_indices = []
@@ -1725,5 +2184,7 @@ async def find(request: dict) -> dict:
 
     diagnostics.retrieval(candidate_count, len(leads), sum(page is not None for page in pages))
     # Keep the event loop responsive to the server deadline on long documents.
-    return await asyncio.to_thread(rerank, query, topic, role, max_age,
-                                   not source and bool(hint), leads, pages)
+    return await asyncio.to_thread(
+        rerank, query, topic, role, max_age, not source and bool(hint), leads, pages,
+        official_keys=official_keys,
+    )
