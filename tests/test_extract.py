@@ -267,13 +267,16 @@ def test_annual_filing_tables_evidence_and_token_reduction(fixture_server):
     _assert_inspect_contract(insp)
 
     # Balance sheet table should rank at or near the very top.
-    table_slices = [s for s in insp["outline"] if s["kind"] == "table"]
+    inventory = _inspect_local(base, "/annual", "")
+    _assert_inspect_contract(inventory)
+    assert len(insp["outline"]) < len(inventory["outline"])
+    table_slices = [s for s in inventory["outline"] if s["kind"] == "table"]
     assert len(table_slices) >= 2
     assert insp["outline"][0]["kind"] == "table"
     assert "balance" in insp["outline"][0]["title"].lower()
 
     # Chart JSON + SVG should be exposed as chart slices.
-    chart_slices = [s for s in insp["outline"] if s["kind"] == "chart"]
+    chart_slices = [s for s in inventory["outline"] if s["kind"] == "chart"]
     assert len(chart_slices) >= 1
 
     bs = _open_local(base, "/annual", insp["outline"][0]["slice_id"])
@@ -312,8 +315,16 @@ def test_stable_slice_ids_across_queries(fixture_server):
     ids1 = {s["slice_id"] for s in r1["outline"]}
     ids2 = {s["slice_id"] for s in r2["outline"]}
     ids3 = {s["slice_id"] for s in r3["outline"]}
-    assert ids1 == ids2 == ids3
-    # Ordering changes with query while IDs stay identical.
+    inventory = {s["slice_id"] for s in _inspect_local(base, "/annual", "")["outline"]}
+    assert ids1 | ids2 | ids3 <= inventory
+    repeated = _inspect_local(base, "/annual", "total assets 2025")
+    assert repeated == r1
+    for response in (r1, r2, r3):
+        sid = response["outline"][0]["slice_id"]
+        _assert_open_contract(_open_local(base, "/annual", sid), sid)
+    # The same evidence must keep its ID under a different query.
+    assets = _inspect_local(base, "/annual", "balance sheets total assets")
+    assert assets["outline"][0]["slice_id"] == r1["outline"][0]["slice_id"]
     assert r1["outline"][0]["slice_id"] != r2["outline"][0]["slice_id"]
     assert r3["outline"][0]["kind"] == "chart"
 
@@ -625,8 +636,13 @@ def test_large_table_chunking_and_outline_cap():
     try:
         res = extract._inspect_impl({"contract": "agent-search/1", "url": fake_url, "query": "Section 215"}, allow_private=False, enable_browser=False)
         _assert_inspect_contract(res)
-        assert len(res["outline"]) == 200
+        assert 1 <= len(res["outline"]) < 10
         assert res["outline"][0]["slice_id"] == "s215"
+        # Unfiltered browsing still exercises the contract's 200-entry ceiling.
+        res = extract._inspect_impl({"contract": "agent-search/1", "url": fake_url, "query": ""}, enable_browser=False)
+        _assert_inspect_contract(res)
+        assert len(res["outline"]) == 200
+        assert "s215" not in {item["slice_id"] for item in res["outline"]}
         assert any(w["code"] == "partial" for w in res["warnings"])
     finally:
         with extract._CACHE_LOCK:

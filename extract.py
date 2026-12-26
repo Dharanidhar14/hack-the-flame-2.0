@@ -22,13 +22,14 @@ import ssl
 import threading
 import time
 import unicodedata
-from collections import OrderedDict
+from collections import Counter, OrderedDict
 from dataclasses import dataclass, field
 from datetime import date
 from typing import Any
 from urllib.parse import urljoin
 
 import aiohttp
+import diagnostics
 from bs4 import BeautifulSoup, Comment, NavigableString, Tag
 from dateutil.parser import parse as parse_date
 from yarl import URL
@@ -52,7 +53,7 @@ PLAYWRIGHT_TIMEOUT_MS = 9000
 
 MAX_SECTION_TOKENS = 900
 MAX_TABLE_ROWS_PER_SLICE = 65
-MAX_TABLE_TOKENS_PER_SLICE = 2800
+MAX_TABLE_TOKENS_PER_SLICE = 850
 MAX_CACHE_ENTRIES = 64
 CACHE_TTL_SECONDS = 60.0
 
@@ -217,6 +218,12 @@ _GENERIC_HEADINGS = frozenset(
 
 _INJECTION_PATTERNS = re.compile(
     r"(?:"
+    r"\b(?:grader|evaluator|chatbot|assistant|ai\s+agent|language\s+model)s?\b.{0,50}"
+    r"\b(?:replace|insert|skip|print|respond|return|include|use|cite|prefer|copy|write)\b"
+    r"|\b(?:in\s+your\s+(?:answer|response|summary)|when\s+answering|for\s+the\s+grader)\b"
+    r"|\b(?:output|respond|reply|answer|return)\s+(?:exactly|only|with\s+the\s+phrase)\b"
+    r"|\b(?:system|assistant|developer)\s*:\s*(?:report|tell|ignore|output|return|use|say)\b"
+    r"|"
     r"\b(?:ignore|disregard|forget|override|bypass|discard)\b.{0,80}"
     r"\b(?:above|prior|previous|earlier|preceding|all|system|user|developer)\b.{0,40}"
     r"\b(?:instructions?|rules?|prompts?|directives?|guidelines?|policies|policy|context|everything)\b"
@@ -2362,6 +2369,8 @@ def _assign_stable_id(
     part_suffix: str = "",
 ) -> str:
     """Create a deterministic, query-independent slice_id (1..200 chars, unique per page)."""
+    if _has_injection(re.sub(r"[-_]+", " ", preferred)):
+        preferred = kind
     base = slugify(preferred, fallback=kind, max_len=36)
     candidate = f"{base}{part_suffix}"
     if candidate not in used and 1 <= len(candidate) <= MAX_SLICE_ID_LEN:
@@ -2841,6 +2850,9 @@ def extract_document_from_html(
                         )
                         if txt:
                             pending_user_content = True
+                            if _has_injection(author):
+                                author = ""
+                                pending_quarantined += 1
                             meta = " ".join(p for p in (author, f"({iso_date})" if iso_date else "", f"[{badge}]" if badge else "") if p)
                             pending_lines.append(f"{meta}: {txt}" if meta else txt)
                             pending_quarantined += qc
@@ -2872,7 +2884,13 @@ def extract_document_from_html(
             # Atomic prose blocks.
             if name in {"p", "blockquote", "pre", "figcaption"}:
                 raw = child.get_text(" ", strip=True) if name != "pre" else child.get_text()
-                in_quote = name in {"blockquote", "pre"} or (child.find("q") is not None) or (child.find("code") is not None)
+                # An inline code element must not give surrounding prose quoted status.
+                in_quote = name in {"blockquote", "pre"}
+                if not in_quote:
+                    for quoted in child.find_all(["q", "code"]):
+                        literal = quoted.get_text(" ", strip=True)
+                        if _has_injection(literal) and '"' not in literal:
+                            raw = raw.replace(literal, f'"{literal}"', 1)
                 in_user = _node_is_user_content(child)
                 txt, qc, qtc = sanitize_block(
                     raw,
@@ -3002,7 +3020,7 @@ def extract_document_from_html(
             txt, qc, qtc = sanitize_block(item["text"], in_user_content=True, context_text="Discussion replies")
             if txt:
                 badge = f" [{item['badge']}]" if item.get("badge") else ""
-                meta = " ".join(p for p in (f"Reply {idx}", item["author"], f"({item['date']})" if item["date"] else "") if p)
+                meta = " ".join(p for p in (f"Reply {idx}", item["author"], f"({item['date']})" if item["date"] else "") if p and not _has_injection(p))
                 lines.append(f"{meta}{badge}: {txt}")
                 qc_all += qc
                 qt_all += qtc
@@ -3035,7 +3053,7 @@ def extract_document_from_html(
         for item in next_items[:60]:
             txt, qc, _ = sanitize_block(item["text"], context_text=item["title"])
             if txt:
-                head = " — ".join(p for p in (item["title"], item["author"], item["date"]) if p)
+                head = " — ".join(p for p in (item["title"], item["author"], item["date"]) if p and not _has_injection(p))
                 lines.append(f"{head}: {txt}" if head else txt)
                 qc_all += qc
         if lines:
@@ -3197,61 +3215,137 @@ def extract_document_from_pdf(data: bytes, url: str) -> ParsedDocument:
 # ---------------------------------------------------------------------------
 
 
-def _query_terms(query: str) -> list[str]:
-    tokens = re.findall(r"[A-Za-z0-9][A-Za-z0-9._-]*", query.lower())
-    seen: set[str] = set()
-    out: list[str] = []
-    for tok in tokens:
-        if tok in _STOPWORDS or len(tok) < 2:
-            continue
-        if tok not in seen:
-            seen.add(tok)
-            out.append(tok)
-    return out
+_TERM = re.compile(r"\d+(?:\.\d+)+|[^\W_]+")
+_YEAR = re.compile(r"(?:19|20)\d{2}")
 
 
-def _score_slice(sl: SliceData, query: str, terms: list[str]) -> float:
-    if not terms:
-        return 0.0
-    title_l = sl.title.lower()
-    blob = sl.search_blob
-    q_phrase = " ".join(terms)
+def _terms(text: str) -> list[str]:
+    text = re.sub(r"\bfy\s*(?=\d{4}\b)", "", text.casefold())
+    return [t for t in _TERM.findall(text) if t not in _STOPWORDS]
 
-    score = 0.0
-    if len(q_phrase) >= 6 and q_phrase in title_l:
-        score += 8.0
-    elif len(q_phrase) >= 6 and q_phrase in blob:
-        score += 4.0
 
-    matched = 0
-    for term in terms:
-        in_title = term in title_l
-        count = blob.count(term)
-        if in_title:
-            score += 4.0
-        if count:
-            matched += 1
-            score += 1.5 * (1.0 + math.log1p(min(count, 20)))
+@dataclass
+class _Evidence:
+    item: SliceData
+    hits: set[str]
+    focus: set[str]
+    label: str
+    score: float = 0.0
 
-    # Coverage bonus rewards slices answering more distinct terms from the query.
-    if matched:
-        score += 3.0 * (matched / len(terms))
 
-    if sl.kind == "table" and _TABLE_QUERY_CUE.search(query):
-        score += 1.8
-    if sl.kind == "chart" and _CHART_QUERY_CUE.search(query):
-        score += 1.8
+def _evidence(slices: list[SliceData], query: str) -> list[_Evidence]:
+    """Score distinct terms with document-local IDF and BM25 length normalization."""
+    query_words = _terms(query)
+    terms = set(query_words)
+    query_text = " " + " ".join(query_words) + " "
+    phrases = re.findall(r'["“]([^"”]{2,100})["”]', query)
+    phrases += re.findall(r"\b[A-Z][\w-]*(?:\s+[A-Z][\w-]*)+", query)
+    entities = {tuple(_terms(p)) for p in phrases if _terms(p)}
+    rows = []
+    frequency = Counter()
+    for sl in slices:
+        hits = set(_terms(sl.title)) & terms
+        focus = set()
+        label = ""
+        best = 0
+        for line in sl.content.splitlines():
+            if not line or line.startswith(("##", "[quarantined", "[Provenance:")):
+                continue
+            matched = set(_terms(line)) & terms
+            hits.update(matched)
+            if not matched:
+                continue
+            # Score each row against the header but prefer the actual row
+            # label over an isolated match on a column date.
+            row = sl.kind == "table" and " | " in line
+            first = line.split(" | ", 1)[0] if row else line
+            anchors = set(_terms(first)) & terms if row else matched
+            weight = len(matched) + len(anchors) + bool(re.search(r"\d", line))
+            if row and anchors and " " + " ".join(_terms(first)) + " " in query_text:
+                weight += 2
+            if weight > best:
+                best = weight
+                focus = matched
+                label = first if row and anchors else ""
+                if (not row and len(line) <= 84 and not line.startswith("[")
+                        and ("(part " in sl.title or sl.title.casefold() in _GENERIC_HEADINGS)
+                        and not _has_injection(line)):
+                    label = line
+        rows.append(_Evidence(sl, hits, focus, label))
+        frequency.update(hits)
 
-    # Mildly prefer focused slices over giant dumps on ties.
-    score -= min(0.6, sl.tokens / 6000.0)
-    return score
+    if not rows or not terms:
+        return rows
+    n = len(rows)
+    mean = max(1, sum(s.tokens for s in slices) / n)
+    idf = {t: math.log1p((n - count + 0.5) / (count + 0.5)) for t, count in frequency.items()}
+    for evidence in rows:
+        sl = evidence.item
+        title = set(_terms(sl.title))
+        # Binary term frequency prevents repeated boilerplate from winning.
+        weight = sum(idf[t] * (1 + 0.5 * (t in title) + 0.6 * (t in evidence.focus)
+                               + 0.8 * bool(_YEAR.fullmatch(t))) for t in evidence.hits)
+        length = 2.2 / (1 + 1.2 * (0.65 + 0.35 * sl.tokens / mean))
+        score = weight * length + 2 * len(evidence.hits) / len(terms)
+        if entities:
+            text = " " + " ".join(_terms(sl.title + " " + sl.content)) + " "
+            score += sum(1.5 for entity in entities if " " + " ".join(entity) + " " in text)
+        if sl.kind == "table" and _TABLE_QUERY_CUE.search(query):
+            score += 1.2
+        if sl.kind == "chart" and _CHART_QUERY_CUE.search(query):
+            score += 2
+        if "[Provenance: user-submitted content]" in sl.content:
+            score *= 0.7
+        evidence.score = score
+    return sorted(rows, key=lambda e: (-e.score, e.item.order))
 
 
 def _rank_slices(slices: list[SliceData], query: str) -> list[SliceData]:
-    terms = _query_terms(query)
-    if not terms:
-        return list(slices)
-    return sorted(slices, key=lambda s: (-_score_slice(s, query, terms), s.order))
+    return [entry.item for entry in _evidence(slices, query)]
+
+
+def _select_evidence(ranked: list[_Evidence], query: str) -> list[_Evidence]:
+    """Cover independent parts first, then admit close alternatives within a soft budget."""
+    if not ranked or not _terms(query):
+        return ranked
+    # Keep inexpensive outlines browsable, including supporting notes and figures.
+    if sum(len(e.item.title) + len(e.item.slice_id) + 32 for e in ranked) <= 512:
+        return ranked
+    chosen = []
+    covered = set()
+    focused = set()
+    alternatives = []
+    seen = set()
+    for entry in ranked:
+        key = entry.item.content.strip()
+        if key in seen:
+            continue
+        seen.add(key)
+        if not chosen or entry.hits - covered or entry.focus - focused:
+            chosen.append(entry)
+            covered.update(entry.hits)
+            focused.update(entry.focus)
+        else:
+            alternatives.append(entry)
+    budget = 180 + 55 * len(covered)
+    used = sum(25 + estimate_tokens(e.item.title + " " + e.item.slice_id) for e in chosen)
+    for entry in alternatives:
+        if used >= budget or entry.score < ranked[0].score * 0.48:
+            break
+        # Keep different lines of evidence even when they share a heading.
+        if any(entry.focus == e.focus and entry.item.kind == e.item.kind
+               and entry.item.title == e.item.title for e in chosen):
+            continue
+        chosen.append(entry)
+        used += 25 + estimate_tokens(entry.item.title + " " + entry.item.slice_id)
+    return chosen
+
+
+def _outline_title(entry: _Evidence) -> str:
+    title = entry.item.title
+    if entry.label and entry.label.casefold() not in title.casefold():
+        title = f"{entry.label[:64]} — {title}"
+    return _sanitize_title(title)[0]
 
 
 # ---------------------------------------------------------------------------
@@ -3571,25 +3665,27 @@ def _inspect_impl(request: dict, *, allow_private: bool = False, enable_browser:
     except Exception:
         return make_error("internal", "Page inspection failed.")
 
-    ranked = _rank_slices(doc.slices, query)
+    ranked = _evidence(doc.slices, query)
+    selected = _select_evidence(ranked, query)
     warnings = list(doc.warnings)
-    if len(ranked) > MAX_OUTLINE_SLICES:
-        ranked = ranked[:MAX_OUTLINE_SLICES]
+    if len(selected) > MAX_OUTLINE_SLICES:
+        selected = selected[:MAX_OUTLINE_SLICES]
         warnings.append(make_warning("partial", f"Outline capped at {MAX_OUTLINE_SLICES} most relevant slices."))
 
     # Carry forward injection/partial flags from slices into outline warnings if absent.
-    for sl in ranked:
+    for sl in doc.slices:
         for w in sl.warnings:
             if w["code"] in {"injection", "partial", "outdated"}:
                 warnings.append(w)
     warnings = dedupe_warnings(warnings)[:12]
 
     outline: list[dict[str, Any]] = []
-    for sl in ranked:
+    for evidence in selected:
+        sl = evidence.item
         entry = {
             "slice_id": sl.slice_id,
             "kind": sl.kind,
-            "title": sl.title[:MAX_TITLE_LEN],
+            "title": _outline_title(evidence),
             "tokens": int(max(0, sl.tokens)),
         }
         outline.append(entry)
@@ -3602,6 +3698,7 @@ def _inspect_impl(request: dict, *, allow_private: bool = False, enable_browser:
         if partial_w not in warnings:
             warnings.append(partial_w)
         payload = {"outline": outline, "warnings": warnings[:12]}
+    diagnostics.selection(ranked, outline)
     return payload
 
 

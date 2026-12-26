@@ -14,6 +14,8 @@ from itertools import zip_longest
 from urllib.parse import quote, unquote, urljoin
 
 import aiohttp
+import diagnostics
+from extract import _has_injection
 from bs4 import BeautifulSoup
 from dateutil.parser import parse
 from ddgs import DDGS
@@ -365,9 +367,9 @@ def candidates(rows: list[dict], base: str) -> list[Candidate]:
             continue
         title = clean(str(row.get("title") or row.get("name") or url.host))
         summary = clean(str(row.get("snippet") or row.get("body") or row.get("description") or "")[:1000])
-        if INSTRUCTION.search(title):
+        if INSTRUCTION.search(title) or _has_injection(title):
             title = url.host
-        if INSTRUCTION.search(summary):
+        if INSTRUCTION.search(summary) or _has_injection(summary):
             summary = ""
         stamp = row.get("date") or row.get("published_at") or row.get("updated_at")
         published = stamp if isinstance(stamp, date) else as_date(stamp)
@@ -571,7 +573,7 @@ def rank(candidate: Candidate, page: Page | None, topic: Topic, role: set[str],
     terms = topic.terms
     url = web_url(candidate.url)
     title = page.title if page and page.title else candidate.title
-    if INSTRUCTION.search(title):
+    if INSTRUCTION.search(title) or _has_injection(title):
         title = url.host
     stamp = (page.published if page else None) or candidate.published
     age = (today - stamp).days if stamp else None
@@ -641,7 +643,8 @@ def rank(candidate: Candidate, page: Page | None, topic: Topic, role: set[str],
         flags.append("Possibly superseded.")
     if best:
         detail = excerpt(best, terms)
-        flags.append("Check source for evidence." if INSTRUCTION.search(detail) else detail)
+        unsafe = INSTRUCTION.search(detail) or _has_injection(detail) or _has_injection(best.context)
+        flags.append("Check source for evidence." if unsafe else detail)
     elif page:
         flags.append("Title or URL match only.")
     else:
@@ -743,12 +746,14 @@ async def find(request: dict) -> dict:
             leads = await discover_public(query, hint)
 
         leads.sort(key=lambda item: priority(item, topic, role), reverse=True)
+        candidate_count = len(leads)
         leads = leads[:14]
         pages = await asyncio.gather(*(
             fetch_page(session, lead, account if URL(lead.url).origin() == site else None)
             for lead in leads
         ))
 
+    diagnostics.retrieval(candidate_count, len(leads), sum(page is not None for page in pages))
     # Keep the event loop responsive to the server deadline on long documents.
     return await asyncio.to_thread(rerank, query, topic, role, max_age,
                                    not source and bool(hint), leads, pages)

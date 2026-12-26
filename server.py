@@ -14,8 +14,10 @@ from pydantic import BaseModel, ConfigDict, PositiveInt
 from starlette.concurrency import run_in_threadpool
 
 from search import SearchError, find
+from diagnostics import TraceRoute
 
 app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None)
+app.router.route_class = TraceRoute
 # The engine request carries no per-call deadline. Leave time for transport
 # and JSON encoding within the benchmark's default 20 seconds.
 CALL_TIMEOUT = 18
