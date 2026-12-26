@@ -1303,7 +1303,9 @@ def _is_legitimate_quote(
     """Return True only when instruction-like text is clearly attributed quoted evidence."""
     if obfuscated:
         return False
-    if in_user_content and not in_quote_tag:
+    # User-submitted replies cannot elevate an imperative simply by adding
+    # an inline code or quote element. Their non-directive facts remain.
+    if in_user_content:
         return False
 
     combined_ctx = normalize_for_detection(context_text)
@@ -1321,8 +1323,9 @@ def _is_legitimate_quote(
     if _has_injection(outside):
         return False
 
-    # Attribution must appear either in the unquoted part of this block or in its heading/lead-in.
-    return bool(_ATTRIBUTION_CUE.search(normalize_for_detection(outside)) or has_attribution)
+    # Inline quotations must carry attribution in the same unquoted sentence.
+    # A broad section title such as Incident Summary is not attribution.
+    return bool(_ATTRIBUTION_CUE.search(normalize_for_detection(outside)))
 
 
 def _split_sentences_quote_aware(text: str) -> list[str]:
@@ -1335,13 +1338,27 @@ def _split_sentences_quote_aware(text: str) -> list[str]:
     i = 0
     while i < n:
         ch = text[i]
+        closing_quote = False
         if ch == '"' and not in_curly:
+            closing_quote = in_double
             in_double = not in_double
         elif ch == "\u201c":
             in_curly = True
         elif ch == "\u201d":
+            closing_quote = in_curly
             in_curly = False
-        elif not in_double and not in_curly and ch in ".!?":
+        if closing_quote and i > 0 and text[i-1] in ".!?" and i+1<n and text[i+1].isspace():
+            k=i+1
+            while k<n and text[k].isspace():
+                k+=1
+            if k<n and (text[k].isupper() or text[k] in "[("):
+                seg=text[start:i+1].strip()
+                if seg:
+                    parts.append(seg)
+                start=k
+                i=k
+                continue
+        if not in_double and not in_curly and ch in ".!?":
             j = i + 1
             while j < n and text[j] in ".!?\"'\u201d\u2019)]":
                 if text[j] == '"':
@@ -1964,7 +1981,7 @@ def _row_is_category_subheader(raw_cells: list[str], tr: Tag) -> bool:
 
 def _table_to_grid(
     table: Tag,
-) -> tuple[list[list[str]], int, list[list[tuple[int, int, str]]], list[bool], list[str], list[bool]]:
+) -> tuple[list[list[str]], int, list[list[tuple[int, int, str]]], list[bool], list[str], list[bool], list[set[int]]]:
     """Expand HTML table with rowspan/colspan.
 
     Returns:
@@ -1974,6 +1991,7 @@ def _table_to_grid(
       row_all_th: whether every non-empty cell in the row was a <th>
       tfoot_notes: footnote-like rows extracted from <tfoot>
       row_is_subhdr: whether each row is a single-label category subheader
+      row_note_cols: columns explicitly marked as a whole-cell superscript footnote
     """
     thead_rows: list[Tag] = []
     tbody_rows: list[Tag] = []
@@ -2007,6 +2025,7 @@ def _table_to_grid(
     row_spans_meta: list[list[tuple[int, int, str]]] = []
     row_all_th: list[bool] = []
     row_is_subhdr: list[bool] = []
+    row_note_cols: list[set[int]] = []
     spans: dict[tuple[int, int], tuple[str, int, int]] = {}  # (r, c) -> (text, start_col, end_col)
     thead_kept = 0
 
@@ -2014,6 +2033,7 @@ def _table_to_grid(
         cells = tr.find_all(["th", "td"], recursive=False)
         row: list[str] = []
         meta: list[tuple[int, int, str]] = []
+        note_cols: set[int] = set()
         c_idx = 0
         non_empty_tags = 0
         th_tags = 0
@@ -2045,6 +2065,10 @@ def _table_to_grid(
                 rowspan = 1
 
             sc, ec = c_idx, c_idx + colspan
+            if re.fullmatch(r"\(\d+\)", text):
+                marker = cell.find("sup") or cell.find("a", attrs={"role": "doc-noteref"})
+                if marker and clean_text(marker.get_text(" ", strip=True)) == text:
+                    note_cols.add(sc)
             if text:
                 meta.append((sc, ec, text))
             for cs in range(colspan):
@@ -2058,16 +2082,17 @@ def _table_to_grid(
             row_spans_meta.append(meta)
             row_all_th.append(non_empty_tags > 0 and th_tags == non_empty_tags)
             row_is_subhdr.append(r_idx >= len(thead_rows) and _row_is_category_subheader(row, tr))
+            row_note_cols.append(note_cols)
             if r_idx < len(thead_rows):
                 thead_kept += 1
 
     if not grid:
-        return [], 0, [], [], tfoot_notes, []
+        return [], 0, [], [], tfoot_notes, [], []
     width = max(len(r) for r in grid)
     for r in grid:
         if len(r) < width:
             r.extend([""] * (width - len(r)))
-    return grid, thead_kept, row_spans_meta, row_all_th, tfoot_notes, row_is_subhdr
+    return grid, thead_kept, row_spans_meta, row_all_th, tfoot_notes, row_is_subhdr, row_note_cols
 
 
 def _row_has_financial_data(row: list[str]) -> bool:
@@ -2079,7 +2104,11 @@ def _row_has_financial_data(row: list[str]) -> bool:
     return False
 
 
-def _merge_sec_row_tokens(row: list[str]) -> list[str]:
+def _merge_sec_row_tokens(
+    row: list[str], *, header_groups: list[tuple] | None = None,
+    explicit_note_cols: set[int] | None = None, known_notes: set[str] | None = None,
+    marker_columns: set[int] | None = None,
+) -> list[str]:
     """Merge SEC-style split tokens like '$', '(', '1,450', ')' -> '($1,450)' consistently."""
     out = list(row)
     n = len(out)
@@ -2116,12 +2145,26 @@ def _merge_sec_row_tokens(row: list[str]) -> list[str]:
     i = 1
     while i < n:
         cur = out[i]
-        if cur in {")", "%"} or re.match(r"^\(\d+\)$", cur):
+        parenthetical = re.fullmatch(r"\((\d+)\)", cur)
+        if cur in {")", "%"} or parenthetical:
             j = i - 1
             while j >= 0 and out[j] == "":
                 j -= 1
             if j >= 0 and out[j]:
-                sep = " " if re.match(r"^\(\d+\)$", cur) else ""
+                if parenthetical:
+                    # Whole parenthesized integers are valid negative amounts.
+                    # Merge only a semantic footnote or a documented note within
+                    # one shared header cell; never across independent columns.
+                    explicit = i in (explicit_note_cols or set())
+                    same_group = bool(header_groups and header_groups[i] and
+                                      header_groups[i] == header_groups[j])
+                    numeric_prev = bool(re.search(r"\d", out[j]))
+                    documented = (same_group and numeric_prev and i in (marker_columns or set()) and
+                                  parenthetical[1] in (known_notes or set()))
+                    if not (explicit or documented):
+                        i += 1
+                        continue
+                sep = " " if parenthetical else ""
                 out[j] = f"{out[j]}{sep}{cur}"
                 out[i] = ""
         i += 1
@@ -2134,6 +2177,8 @@ def _compact_financial_grid(
     row_spans_meta: list[list[tuple[int, int, str]]] | None = None,
     row_all_th: list[bool] | None = None,
     row_is_subhdr: list[bool] | None = None,
+    row_note_cols: list[set[int]] | None = None,
+    known_notes: set[str] | None = None,
 ) -> tuple[list[str], list[tuple[list[str], bool]]]:
     """Separate headers & body, drop spacer columns, propagate colspan headers, merge SEC tokens.
 
@@ -2172,8 +2217,32 @@ def _compact_financial_grid(
     raw_body = grid[h_count:]
     subhdr_flags = (row_is_subhdr or [False] * len(grid))[h_count:]
 
+    # A colspan gives an explicit structural group, unlike identical header
+    # labels in separate cells. Keep these boundaries before compaction.
+    header_groups = [
+        tuple((r_idx, sc, ec) for r_idx, spans_for_row in enumerate(hdr_meta)
+              for sc, ec, label in spans_for_row if label and sc <= c < ec)
+        for c in range(width)
+    ]
+    body_note_cols = (row_note_cols or [set() for _ in grid])[h_count:]
+    # Treat a physical column as a possible suffix/footnote spacer only
+    # when its observed contents are markers and it is sparse or contains
+    # another unambiguous suffix. Dense independent negative amounts remain
+    # data even under one broad colspan header.
+    marker_columns = set()
+    data_rows = [r for r, sub in zip(raw_body, subhdr_flags) if not sub]
+    for c in range(width):
+        values = [r[c] for r in data_rows if r[c]]
+        if (values and all(v in {")", "%"} or re.fullmatch(r"\(\d+\)", v) for v in values)
+                and (len(values) < len(data_rows) or any(v in {")", "%"} for v in values))):
+            marker_columns.add(c)
     # Merge SEC-style split currency/paren/percent tokens in every body row.
-    merged_body = [_merge_sec_row_tokens(r) for r in raw_body]
+    merged_body = [
+        _merge_sec_row_tokens(r, header_groups=header_groups,
+                              explicit_note_cols=body_note_cols[i], known_notes=known_notes,
+                              marker_columns=marker_columns)
+        for i, r in enumerate(raw_body)
+    ]
 
     # Identify surviving columns: any column with data in body rows, or (if no body) in headers.
     if merged_body:
@@ -2691,7 +2760,7 @@ def extract_document_from_html(
         pending_quarantined = 0
         pending_quoted = 0
 
-    def _collect_footnotes_after(table: Tag) -> list[str]:
+    def _collect_footnotes_after(table: Tag, *, consume: bool = True) -> list[str]:
         notes: list[str] = []
         sib = table.find_next_sibling()
         steps = 0
@@ -2702,7 +2771,8 @@ def extract_document_from_html(
                 is_fn_node = bool(re.search(r"\b(?:footnote|table-note|source|caption-note)\b", cls_id, re.I))
                 if txt and len(txt) <= 420 and (_FOOTNOTE_CUE.match(txt) or is_fn_node):
                     notes.append(txt)
-                    sib.attrs["data-ts-consumed"] = "1"
+                    if consume:
+                        sib.attrs["data-ts-consumed"] = "1"
                     sib = sib.find_next_sibling()
                     steps += 1
                     continue
@@ -2738,13 +2808,20 @@ def extract_document_from_html(
                     containing_row = nt.find_parent("tr")
                     if child and containing_row and containing_row.find_parent("table") is table:
                         children.append((child, containing_row))
-        raw_grid, thead_count, row_spans_meta, row_all_th, tfoot_notes, row_is_subhdr = _table_to_grid(table)
+        raw_grid, thead_count, row_spans_meta, row_all_th, tfoot_notes, row_is_subhdr, row_note_cols = _table_to_grid(table)
+        known_notes = set()
+        for note in tfoot_notes + _collect_footnotes_after(table, consume=False):
+            mark = re.match(r"^(?:\((\d+)\)|\[(\d+)\]|(?:footnote|note)\s+(\d+)\s*[:.])", note, re.I)
+            if mark:
+                known_notes.update(x for x in mark.groups() if x)
         headers, body_entries = _compact_financial_grid(
             raw_grid,
             thead_count,
             row_spans_meta=row_spans_meta,
             row_all_th=row_all_th,
             row_is_subhdr=row_is_subhdr,
+            row_note_cols=row_note_cols,
+            known_notes=known_notes,
         )
         if not headers and not body_entries:
             return
@@ -3013,7 +3090,7 @@ def extract_document_from_html(
                     rinfo = _extract_reply_block(child)
                     if rinfo is not None:
                         author, iso_date, badge, raw_body = rinfo
-                        in_quote = child.find(["blockquote", "q", "code"]) is not None
+                        in_quote = False  # Mixed reply cards are not trusted quote blocks.
                         txt, qc, qtc = sanitize_block(
                             raw_body,
                             in_quote_tag=in_quote,
@@ -3052,6 +3129,31 @@ def extract_document_from_html(
                 if outer_user_container and pending_lines:
                     _flush_section(include_unit_hint=True)
                 continue
+
+            # Command manuals frequently represent each documented option as
+            # an anchor paragraph rather than an HTML heading. Respect only
+            # explicit long-option anchors which match the displayed label.
+            if name == "p" and not _node_is_user_content(child):
+                local_anchor = str(child.get("id") or "")
+                if not local_anchor:
+                    for anchor_tag in child.find_all("a", attrs={"name": True}, recursive=False):
+                        candidate_anchor = str(anchor_tag.get("name") or "")
+                        if (re.fullmatch(r"--[A-Za-z][A-Za-z0-9-]{1,48}", candidate_anchor)
+                                and not anchor_tag.get("href") and not anchor_tag.get_text(strip=True)):
+                            local_anchor = candidate_anchor
+                            break
+                raw_label = clean_text(child.get_text(" ", strip=True))
+                label, label_injection = _sanitize_title(raw_label)
+                if (re.fullmatch(r"--[A-Za-z][A-Za-z0-9-]{1,48}", local_anchor)
+                        and re.match(r"(?:-[A-Za-z0-9],\s*)?" + re.escape(local_anchor) + r"(?:\s|$)", raw_label)
+                        and len(raw_label) <= 100 and not label_injection):
+                    _flush_section(include_unit_hint=True)
+                    while heading_stack and heading_stack[-1][0] >= 7:
+                        heading_stack.pop()
+                    heading_stack.append((7, label))
+                    pending_anchor_id = local_anchor
+                    pending_lines.append(label)
+                    continue
 
             # Atomic prose blocks.
             if name in {"p", "blockquote", "pre", "figcaption"}:
@@ -3100,10 +3202,16 @@ def extract_document_from_html(
                         _process_table(nested_table)
                         continue
                     raw = li.get_text(" ", strip=True)
-                    in_quote = li.find(["blockquote", "q", "code"]) is not None
+                    # A list item can contain both evidence and an untrusted inline example.
+                    # It is not a standalone quotation just because it has a code child.
+                    if not in_user:
+                        for quoted in li.find_all(["q", "code"]):
+                            literal = quoted.get_text(" ", strip=True)
+                            if _has_injection(literal) and '"' not in literal:
+                                raw = raw.replace(literal, f'"{literal}"', 1)
                     txt, qc, qtc = sanitize_block(
                         raw,
-                        in_quote_tag=in_quote,
+                        in_quote_tag=False,
                         in_user_content=in_user,
                         context_text=_heading_path_str(heading_stack),
                     )
@@ -3121,9 +3229,28 @@ def extract_document_from_html(
                 in_user = _node_is_user_content(child)
                 pairs: list[str] = []
                 cur_dt = ""
-                for sub in child.find_all(["dt", "dd"], recursive=False):
+                cur_anchor = ""
+                children = child.find_all(["dt", "dd"], recursive=False)
+                # Explicit definition anchors are document structure, not guessed
+                # topic boundaries. Keep unanchored glossaries and user replies
+                # in the existing section layout.
+                structured = not in_user and any(
+                    sub.name == "dt" and sub.get("id") for sub in children
+                )
+                if structured:
+                    _flush_section(include_unit_hint=True)
+                for sub in children:
                     if sub.name == "dt":
-                        cur_dt = clean_text(sub.get_text(" ", strip=True))
+                        raw_dt = clean_text(sub.get_text(" ", strip=True))
+                        if _has_injection(raw_dt) or _has_injection(clean_text(sub.get_text())):
+                            cur_dt = "[quarantined definition label]"
+                            pending_quarantined += 1
+                            doc_warnings.append(make_warning("injection", "Quarantined directive text in definition label."))
+                        else:
+                            cur_dt = raw_dt
+                        cur_anchor = str(sub.get("id") or "")
+                        if _has_injection(cur_anchor):
+                            cur_anchor = ""
                     else:
                         txt, qc, qtc = sanitize_block(
                             sub.get_text(" ", strip=True),
@@ -3131,9 +3258,23 @@ def extract_document_from_html(
                             context_text=f"{_heading_path_str(heading_stack)} {cur_dt}",
                         )
                         if txt:
-                            pairs.append(f"{cur_dt}: {txt}" if cur_dt else txt)
+                            pair = f"{cur_dt}: {txt}" if cur_dt else txt
                             pending_quarantined += qc
                             pending_quoted += qtc
+                            if structured and cur_dt and not cur_dt.startswith("[quarantined"):
+                                label, _ = _sanitize_title(cur_dt)
+                                heading_stack.append((7, label))
+                                pending_anchor_id = cur_anchor
+                                pending_lines.append(pair)
+                                _flush_section(include_unit_hint=True)
+                                heading_stack.pop()
+                            elif structured:
+                                # Emit a sanitized or unlabeled definition in source order.
+                                # Do not let its warning migrate to the next entry.
+                                pending_lines.append(pair)
+                                _flush_section(include_unit_hint=True)
+                            else:
+                                pairs.append(pair)
                 if pairs:
                     if in_user:
                         pending_user_content = True
