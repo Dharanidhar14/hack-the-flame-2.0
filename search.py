@@ -21,6 +21,7 @@ from urllib.parse import quote, unquote, urljoin
 
 import aiohttp
 import diagnostics
+import official
 from extract import _has_injection
 from bs4 import BeautifulSoup
 from dateutil.parser import parse
@@ -1430,10 +1431,25 @@ async def find(request: dict) -> dict:
                 diagnostics.search_outcome(reason="transport_error")
                 raise SearchError("blocked", "Could not read the supplied search source.", reason="transport_error") from exc
         else:
-            disc_deadline = min(deadline - 5.0, time.monotonic() + DISCOVERY_BUDGET_SECONDS)
-            if disc_deadline <= time.monotonic() + 0.5:
-                disc_deadline = max(time.monotonic() + 1.0, deadline - 1.5)
-            leads = await discover_public(query, hint, deadline=disc_deadline)
+            leads = []
+            off_deadline = min(deadline - 5.0, time.monotonic() + 5.0)
+            if off_deadline > time.monotonic() + 0.5:
+                off_leads, off_used = await official.resolve(
+                    session,
+                    query,
+                    deadline=off_deadline,
+                    user_agent=_search_user_agent(),
+                    as_date_fn=as_date,
+                    candidate_cls=Candidate,
+                )
+                if off_leads:
+                    leads = _merge_candidates([off_leads])
+                    diagnostics.search_outcome(reason="ok", official_hits=len(leads), official_sources=len(off_used))
+            if not leads:
+                disc_deadline = min(deadline - 5.0, time.monotonic() + DISCOVERY_BUDGET_SECONDS)
+                if disc_deadline <= time.monotonic() + 0.5:
+                    disc_deadline = max(time.monotonic() + 1.0, deadline - 1.5)
+                leads = await discover_public(query, hint, deadline=disc_deadline)
 
         leads.sort(key=lambda item: priority(item, topic, role, query), reverse=True)
         candidate_count = len(leads)

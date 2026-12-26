@@ -71,6 +71,8 @@ def search_outcome(
     fallback_used: bool = False,
     active_workers: int = 0,
     queued_workers: int = 0,
+    official_hits: int = 0,
+    official_sources: int = 0,
 ):
     """Record strictly allowlisted search execution telemetry without raw queries or URLs."""
     metrics = _current.get()
@@ -87,6 +89,8 @@ def search_outcome(
         fallback_used=bool(fallback_used),
         active_workers=int(max(0, active_workers)),
         queued_workers=int(max(0, queued_workers)),
+        official_hits=int(max(0, official_hits)),
+        official_sources=int(max(0, official_sources)),
     )
 
 
