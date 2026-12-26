@@ -336,7 +336,7 @@ def test_sec_style_multi_year_table_colspan_units_subheaders_and_footnotes():
     assert "Years Ended December 31" in cols[2] and "2024" in cols[2] and "USD" in cols[2]
     # Exact token merges and alignment.
     assert "Cash and equivalents (1) | $4,210 | $3,880" in content
-    assert "Net adjustment | $(615) | $(420)" in content
+    assert "Net adjustment | ($615) | ($420)" in content
     assert "Operating margin | 18.4% | 15.9%" in content
     assert "Property and equipment, net | 19,450 (2) | 17,910" in content
     # Category subheaders & footnotes preserved (from both tfoot and trailing p.footnote).

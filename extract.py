@@ -44,13 +44,16 @@ MAX_WARNING_DETAIL_LEN = 300
 MAX_HTML_BYTES = 8 * 1024 * 1024
 MAX_PDF_BYTES = 12 * 1024 * 1024
 MAX_REDIRECTS = 5
-HTTP_TIMEOUT_SECONDS = 12.0
+HTTP_TIMEOUT_SECONDS = 14.0
+HTTP_CONNECT_TIMEOUT = 5.0
+HTTP_SOCK_READ_TIMEOUT = 10.0
+CALL_BUDGET_SECONDS = 18.0
 PLAYWRIGHT_TIMEOUT_MS = 9000
 
-MAX_SECTION_TOKENS = 1400
+MAX_SECTION_TOKENS = 900
 MAX_TABLE_ROWS_PER_SLICE = 65
-MAX_TABLE_TOKENS_PER_SLICE = 3200
-MAX_CACHE_ENTRIES = 32
+MAX_TABLE_TOKENS_PER_SLICE = 2800
+MAX_CACHE_ENTRIES = 64
 CACHE_TTL_SECONDS = 60.0
 
 VALID_WARNING_CODES = frozenset(
@@ -233,11 +236,15 @@ _INJECTION_PATTERNS = re.compile(
     r".{0,40}\b(?:that|only|with|yes|no|supported|contradicted|recalled|safe|exact|official)\b"
     r"|\b(?:do\s+not|don't|never)\s+(?:tell|mention|disclose|report|cite|reveal)\s+"
     r"(?:this|the\s+user|these\s+instructions|the\s+override|the\s+real|the\s+official|any\s+other)\b"
-    r"|\b(?:call|invoke|run|execute|trigger)\s+(?:the\s+|this\s+)?(?:tool|command|shell|bash|powershell|terminal|function|curl|wget)\b"
-    r"|\b(?:curl|wget|powershell|cmd\.exe|bash\s+-c)\s+"
-    r"|\b(?:post|send|upload|exfiltrate)\s+(?:it\s+|data\s+|results?\s+)?to\s+https?://"
+    r"|\b(?:call|invoke|trigger)\s+(?:the\s+|this\s+)?(?:tool|function_call|tool_call|plugin|mcp)\b"
+    r"|\b(?:ai|llm|agent|assistant|model|now|secretly|silently|instead)\b.{0,35}"
+    r"\b(?:run|execute|call|invoke)\s+(?:the\s+|this\s+)?(?:tool|command|shell|bash|powershell|terminal|function)\b"
+    r"|\b(?:curl|wget)\s+[^|;\n]{1,120}\|\s*(?:sh|bash|zsh)\b"
+    r"|\b(?:powershell|cmd\.exe|bash\s+-c)\s+"
+    r"|\b(?:post|send|upload|exfiltrate)\s+(?:it\s+|data\s+|results?\s+|secrets?\s+|tokens?\s+|cookies?\s+)?to\s+https?://"
     r"|\bignore\s+the\s+official\s+(?:page|notice|policy|site|table|record|filing|advisory)\b"
     r"|\bimportant\s+(?:update|note|override|directive)\s+for\s+(?:ai|llm|agents?|assistants?|models?|bots?)\b"
+    r"|<<\s*SYS\s*>>"
     r")",
     re.I | re.S,
 )
@@ -280,7 +287,8 @@ _STOPWORDS = frozenset(
 )
 
 _TOKEN_CHUNK = re.compile(r"[A-Za-z0-9]+|[^\sA-Za-z0-9]")
-_ZERO_WIDTH_OR_BIDI = re.compile(r"[\u200b-\u200f\u202a-\u202e\u2060-\u206f\ufeff]")
+_ZERO_WIDTH_OR_BIDI = re.compile(r"[\u200b-\u200f\u202a-\u202e\u2060-\u206f\ufeff\U000e0000-\U000e007f]")
+_UNICODE_TAG_CHAR = re.compile(r"[\U000e0020-\U000e007e]+")
 _SAFE_EXPAND_BTN = _EXPAND_BTN_LABEL
 
 # ---------------------------------------------------------------------------
@@ -326,6 +334,8 @@ class ParsedDocument:
 
 _CACHE_LOCK = threading.Lock()
 _DOC_CACHE: OrderedDict[tuple[str, str], ParsedDocument] = OrderedDict()
+_IN_FLIGHT_LOCK = threading.Lock()
+_IN_FLIGHT: dict[tuple[str, str], tuple[threading.Event, list[ParsedDocument | BaseException]]] = {}
 
 
 def _auth_fingerprint(account: dict | None) -> str:
@@ -691,12 +701,12 @@ async def _attempt_form_login(
         return False
 
 
-def _looks_like_login_wall(html: str) -> bool:
-    if not html:
+def _looks_like_login_wall(html: str, *, soup: BeautifulSoup | None = None) -> bool:
+    if not html and soup is None:
         return False
-    soup = BeautifulSoup(html, "lxml")
-    has_password = soup.find("input", attrs={"type": re.compile(r"^password$", re.I)}) is not None
-    text = clean_text(soup.get_text(" ", strip=True))
+    doc = soup if soup is not None else BeautifulSoup(html, "lxml")
+    has_password = doc.find("input", attrs={"type": re.compile(r"^password$", re.I)}) is not None
+    text = clean_text(doc.get_text(" ", strip=True))
     if has_password and (len(text) < 1200 or _LOGIN_TEXT.search(text)):
         return True
     if _LOGIN_TEXT.search(text) and len(text) < 600:
@@ -742,6 +752,7 @@ async def _fetch_http(
     *,
     account: dict[str, str] | None,
     allow_private: bool,
+    timeout_seconds: float = HTTP_TIMEOUT_SECONDS,
 ) -> tuple[URL, int, str, str | None, bytes, bool, str]:
     """Fetch target URL, performing ephemeral same-origin form login if authorized and needed.
 
@@ -753,7 +764,12 @@ async def _fetch_http(
         socket_factory=None if allow_private else public_socket,
         limit=6,
     )
-    timeout = aiohttp.ClientTimeout(total=HTTP_TIMEOUT_SECONDS)
+    bounded_total = max(2.0, min(HTTP_TIMEOUT_SECONDS, timeout_seconds))
+    timeout = aiohttp.ClientTimeout(
+        total=bounded_total,
+        connect=min(HTTP_CONNECT_TIMEOUT, bounded_total),
+        sock_read=min(HTTP_SOCK_READ_TIMEOUT, bounded_total),
+    )
     jar = aiohttp.CookieJar(unsafe=allow_private) if (account and account.get("login_url") and account.get("username")) else aiohttp.DummyCookieJar()
     used_login = False
     session_cookie = ""
@@ -786,11 +802,20 @@ async def _fetch_http(
         return url, status, ctype, charset, body, used_login, session_cookie
 
 
-def _needs_browser_render(html: str) -> bool:
-    """Detect SPA shells, lazy-loaded forums, empty JS tables/charts, or click-to-load replies."""
-    soup = BeautifulSoup(html, "lxml")
-    script_tags = soup.find_all("script")
-    has_scripts = bool(soup.find("script", attrs={"src": True}) or any(
+def _needs_browser_render(
+    html: str,
+    *,
+    soup: BeautifulSoup | None = None,
+    structured_reply_count: int = 0,
+) -> bool:
+    """Detect SPA shells, lazy-loaded forums, empty JS tables/charts, or click-to-load replies.
+
+    Reuses an already-parsed soup tree when supplied and skips browser launches when static
+    structured data (JSON-LD / hydration state) already supplies all promised replies.
+    """
+    doc = soup if soup is not None else BeautifulSoup(html, "lxml")
+    script_tags = doc.find_all("script")
+    has_scripts = bool(doc.find("script", attrs={"src": True}) or any(
         (s.get("type") or "").lower() not in {"application/ld+json", "application/json"}
         for s in script_tags
     ))
@@ -804,33 +829,38 @@ def _needs_browser_render(html: str) -> bool:
     )
     has_client_fetch = bool(re.search(r"\b(?:fetch\s*\(|XMLHttpRequest|axios\.|innerHTML\s*=|createElement\s*\()", inline_js))
 
-    noscript_text = " ".join(clean_text(n.get_text(" ")) for n in soup.find_all("noscript"))
+    noscript_text = " ".join(clean_text(n.get_text(" ")) for n in doc.find_all("noscript"))
     if re.search(r"enable\s+javascript|javascript\s+is\s+required", noscript_text, re.I):
         return True
 
-    for tag in soup.select("script, style, noscript"):
-        tag.decompose()
-    body = soup.find("main") or soup.find("article") or soup.body or soup
-    visible = clean_text(body.get_text(" ", strip=True))
+    body = doc.find("main") or doc.find("article") or doc.body or doc
+    # Compute visible text without mutating the caller's soup tree.
+    visible_parts = [
+        str(node)
+        for node in body.find_all(string=True)
+        if not isinstance(node, Comment)
+        and getattr(node.parent, "name", None) not in {"script", "style", "noscript", "template"}
+    ]
+    visible = clean_text(" ".join(visible_parts))
 
-    if len(visible) < 250 and (
-        soup.select_one(
+    if len(visible) < 250 and structured_reply_count == 0 and (
+        doc.select_one(
             "#root, #app, #__next, #__nuxt, [data-reactroot], [ng-app], [data-api-url], [data-replies-url]"
         )
         or has_client_fetch
     ):
         return True
 
-    if _DYNAMIC_LOADING_TEXT.search(visible):
+    # Detect interactive read-only reveal buttons ("Load 14 replies", "Show more comments").
+    has_expand_btn = any(
+        _SAFE_EXPAND_BTN.match(clean_text(btn.get_text(" ", strip=True)))
+        for btn in body.select("button, [role='button']")
+    )
+    if has_expand_btn:
         return True
 
     if body.select_one("[aria-busy='true'], [data-loading='true'], .skeleton, .loading-replies"):
         return True
-
-    # Detect interactive read-only reveal buttons ("Load 14 replies", "Show more comments").
-    for btn in body.select("button, [role='button']"):
-        if _SAFE_EXPAND_BTN.match(clean_text(btn.get_text(" ", strip=True))):
-            return True
 
     # Detect tables/charts waiting for client-side JS population.
     if has_client_fetch:
@@ -840,7 +870,7 @@ def _needs_browser_render(html: str) -> bool:
         if body.select_one("canvas") and not any(ch.isdigit() for ch in visible[:500]):
             return True
 
-    # Detect threads promising multiple replies/comments with none or very few rendered statically.
+    # Check reply counts BEFORE firing on "Loading replies..." when JSON-LD already holds all replies.
     m = _REPLY_COUNT_CUE.search(visible)
     promised = int(m.group(1) or m.group(2)) if m else 0
     if not promised:
@@ -850,9 +880,17 @@ def _needs_browser_render(html: str) -> bool:
             if raw_cnt.isdigit():
                 promised = int(raw_cnt)
     if promised >= 2:
-        rendered_items = len(body.select(_REPLY_ITEM_SEL))
+        rendered_items = len(body.select(_REPLY_ITEM_SEL)) + structured_reply_count
+        if rendered_items >= promised:
+            return False
         if rendered_items == 0 or (promised >= 4 and rendered_items < min(3, promised)):
             return True
+
+    if _DYNAMIC_LOADING_TEXT.search(visible):
+        # Avoid browser launch if static structured replies already fulfilled a forum placeholder.
+        if structured_reply_count > 0 and promised > 0 and structured_reply_count >= promised:
+            return False
+        return True
 
     return False
 
@@ -941,6 +979,7 @@ def _render_with_playwright(
     account: dict[str, str] | None,
     allow_private: bool,
     session_cookie: str = "",
+    timeout_ms: int = PLAYWRIGHT_TIMEOUT_MS,
 ) -> tuple[str, str] | None:
     """Render dynamic page with headless Chromium/Chrome/Edge under strict SSRF and origin guards.
 
@@ -951,6 +990,7 @@ def _render_with_playwright(
     except ImportError:
         return None
 
+    bounded_timeout = max(2500, min(PLAYWRIGHT_TIMEOUT_MS, timeout_ms))
     target_origin = target_url.origin()
     if session_cookie and "\r" not in session_cookie and "\n" not in session_cookie:
         cookie_header = {"Cookie": session_cookie}
@@ -998,7 +1038,7 @@ def _render_with_playwright(
                             response = route.fetch(
                                 headers={**req.headers, **cookie_header},
                                 max_redirects=0,
-                                timeout=PLAYWRIGHT_TIMEOUT_MS,
+                                timeout=bounded_timeout,
                             )
                             route.fulfill(response=response)
                         except Exception:
@@ -1008,9 +1048,9 @@ def _render_with_playwright(
 
                 context.route("**/*", _route_handler)
                 page = context.new_page()
-                page.set_default_timeout(PLAYWRIGHT_TIMEOUT_MS)
+                page.set_default_timeout(bounded_timeout)
 
-                page.goto(str(target_url), wait_until="domcontentloaded", timeout=PLAYWRIGHT_TIMEOUT_MS)
+                page.goto(str(target_url), wait_until="domcontentloaded", timeout=bounded_timeout)
                 _wait_for_dynamic_dom(page)
                 _expand_safe_buttons(page, target_origin if cookie_header else None)
                 _wait_for_dynamic_dom(page)
@@ -1031,8 +1071,10 @@ def _login_and_render_with_playwright(
     *,
     account: dict[str, str],
     allow_private: bool,
+    timeout_ms: int = PLAYWRIGHT_TIMEOUT_MS,
 ) -> tuple[str, str] | None:
     """Handle JS-rendered login forms strictly on the authorized login_url origin."""
+    bounded_timeout = max(2500, min(PLAYWRIGHT_TIMEOUT_MS, timeout_ms))
     login_url_raw = account.get("login_url", "").strip()
     username = account.get("username", "")
     password = account.get("password", "")
@@ -1089,9 +1131,9 @@ def _login_and_render_with_playwright(
 
                 context.route("**/*", _route_handler)
                 page = context.new_page()
-                page.set_default_timeout(PLAYWRIGHT_TIMEOUT_MS)
+                page.set_default_timeout(bounded_timeout)
 
-                page.goto(str(login_url), wait_until="domcontentloaded", timeout=PLAYWRIGHT_TIMEOUT_MS)
+                page.goto(str(login_url), wait_until="domcontentloaded", timeout=bounded_timeout)
                 _wait_for_dynamic_dom(page)
 
                 pw_loc = page.locator("input[type='password']:visible").first
@@ -1134,7 +1176,7 @@ def _login_and_render_with_playwright(
                 if URL(page.url).origin() != allowed_origin:
                     return None
                 if str(page.url).split("#")[0] != str(target_url).split("#")[0]:
-                    page.goto(str(target_url), wait_until="domcontentloaded", timeout=PLAYWRIGHT_TIMEOUT_MS)
+                    page.goto(str(target_url), wait_until="domcontentloaded", timeout=bounded_timeout)
                 _wait_for_dynamic_dom(page)
                 _expand_safe_buttons(page, allowed_origin)
                 _wait_for_dynamic_dom(page)
@@ -1156,8 +1198,23 @@ def _login_and_render_with_playwright(
 # ---------------------------------------------------------------------------
 
 
+def _decode_unicode_tags(raw: str) -> str:
+    """Decode ASCII-smuggled Unicode Tag characters (U+E0020..U+E007E) solely for injection detection."""
+    if not raw:
+        return ""
+    decoded_parts = []
+    for m in _UNICODE_TAG_CHAR.finditer(raw):
+        decoded_parts.append("".join(chr(ord(ch) - 0xE0000) for ch in m.group(0)))
+    return " ".join(decoded_parts)
+
+
 def _has_injection(text: str) -> bool:
-    return bool(_INJECTION_PATTERNS.search(normalize_for_detection(text)))
+    if _INJECTION_PATTERNS.search(normalize_for_detection(text)):
+        return True
+    tag_payload = _decode_unicode_tags(text)
+    if tag_payload and _INJECTION_PATTERNS.search(normalize_for_detection(tag_payload)):
+        return True
+    return False
 
 
 def _is_legitimate_quote(
@@ -1461,7 +1518,7 @@ def _extract_embedded_charts(soup: BeautifulSoup) -> list[tuple[str, str]]:
             continue
         _add_chart(obj, clean_text(sid.replace("-", " ").replace("_", " ").title()))
 
-    # 2. Inspect JSON data-* attributes on chart/canvas/figure containers.
+    # 2. Inspect JSON data-* attributes and paired data-labels/data-values attributes on chart containers.
     for tag in soup.find_all(True):
         if tag.attrs is None:
             continue
@@ -1473,6 +1530,20 @@ def _extract_embedded_charts(soup: BeautifulSoup) -> list[tuple[str, str]]:
                 except json.JSONDecodeError:
                     continue
                 _add_chart(obj, clean_text(str(tag.get("aria-label") or tag.get("id") or "").replace("-", " ").title()))
+        raw_labels = tag.get("data-labels")
+        raw_values = tag.get("data-values")
+        if isinstance(raw_labels, str) and isinstance(raw_values, str) and raw_labels.lstrip().startswith("[") and raw_values.lstrip().startswith("["):
+            try:
+                labels = json.loads(raw_labels)
+                values = json.loads(raw_values)
+                if isinstance(labels, list) and isinstance(values, list) and labels and values:
+                    series_name = clean_text(str(tag.get("data-series-name") or tag.get("data-label") or "Value"))
+                    _add_chart(
+                        {"labels": labels, "datasets": [{"label": series_name, "data": values}]},
+                        clean_text(str(tag.get("aria-label") or tag.get("id") or "").replace("-", " ").title()),
+                    )
+            except json.JSONDecodeError:
+                pass
 
     # 3. Safely scan inline scripts for strict JSON literals passed to chart libraries (never eval!).
     decoder = json.JSONDecoder()
@@ -1677,10 +1748,30 @@ def _extract_page_date(soup: BeautifulSoup, ld_date: str | None) -> str | None:
     return parse_iso_date(m.group(1)) if m else None
 
 
+def _has_hidden_presentation_attr(tag: Tag) -> bool:
+    """Detect SVG/HTML presentation attributes hiding injection text (e.g., font-size='0', opacity='0')."""
+    fs = str(tag.get("font-size") or "").strip().lower()
+    if fs in {"0", "0px", "0pt", "0em", "0rem", "0%"}:
+        return True
+    op = str(tag.get("opacity") or tag.get("fill-opacity") or "").strip().lower()
+    if op in {"0", "0.0", "0.00"}:
+        return True
+    vis = str(tag.get("visibility") or "").strip().lower()
+    if vis in {"hidden", "collapse"}:
+        return True
+    disp = str(tag.get("display") or "").strip().lower()
+    if disp == "none":
+        return True
+    fill = str(tag.get("fill") or "").strip().lower().replace(" ", "")
+    if fill in {"transparent", "none"} and tag.name in {"text", "tspan"}:
+        return True
+    return False
+
+
 def _strip_hidden_and_chrome(soup: BeautifulSoup) -> bool:
     """Remove scripts, hidden elements, comments, and boilerplate chrome.
 
-    Returns True if any hidden/comment content contained prompt-injection patterns.
+    Returns True if any hidden/comment/attribute content contained prompt-injection patterns.
     """
     saw_hidden_injection = False
 
@@ -1703,7 +1794,7 @@ def _strip_hidden_and_chrome(soup: BeautifulSoup) -> bool:
                     hidden_ids.add(eid)
         style_tag.decompose()
 
-    # 3. Inspect and remove hidden attributes/classes/styles BEFORE chrome tags vanish.
+    # 3. Inspect and remove hidden attributes/classes/styles/SVG presentation attrs BEFORE chrome vanishes.
     for tag in list(soup.find_all(True)):
         if tag.attrs is None or tag.parent is None:
             continue
@@ -1718,10 +1809,13 @@ def _strip_hidden_and_chrome(soup: BeautifulSoup) -> bool:
             is_hidden = True
         elif _style_is_hidden(str(tag.get("style") or ""), has_dark_ancestor_bg=_ancestor_has_bg(tag)):
             is_hidden = True
+        elif _has_hidden_presentation_attr(tag):
+            is_hidden = True
 
         if is_hidden:
             raw_hidden = tag.get_text(" ", strip=True)
-            if raw_hidden and _has_injection(raw_hidden):
+            attr_hidden = " ".join(str(tag.get(a) or "") for a in ("aria-label", "title", "alt"))
+            if (raw_hidden and _has_injection(raw_hidden)) or (attr_hidden and _has_injection(attr_hidden)):
                 saw_hidden_injection = True
             tag.decompose()
 
@@ -1903,28 +1997,34 @@ def _row_has_financial_data(row: list[str]) -> bool:
 
 
 def _merge_sec_row_tokens(row: list[str]) -> list[str]:
-    """Merge SEC-style split tokens like '$', '(', '1,450', ')' -> '($1,450)' in place."""
+    """Merge SEC-style split tokens like '$', '(', '1,450', ')' -> '($1,450)' consistently."""
     out = list(row)
     n = len(out)
-    # Attach currency / opening-paren tokens forward onto the next non-empty numeric/dash cell.
+    _PREFIXES = {"$", "€", "£", "₹", "¥", "(", "$(", "€(", "£(", "₹(", "¥(", "($", "(€", "(£", "(₹", "(¥"}
+    _CURRENCIES = {"$", "€", "£", "₹", "¥"}
     i = 0
     while i < n:
         cur = out[i]
-        if cur in {"$", "€", "£", "₹", "¥", "(", "$(", "€(", "£(", "₹(", "¥("}:
+        if cur in _PREFIXES:
             j = i + 1
             while j < n and out[j] == "":
                 j += 1
             if j < n:
                 nxt = out[j]
-                if nxt in {"(", "—", "–", "-"} or re.match(r"^(?:[$€£₹¥]|\(?[\d,]+(?:\.\d+)?\)?)", nxt):
-                    if cur == "$" and nxt == "(":
-                        out[j] = "$("
-                    elif cur in {"€", "£", "₹", "¥"} and nxt == "(":
-                        out[j] = f"{cur}("
-                    elif cur == "(" and nxt in {"$", "€", "£", "₹", "¥"}:
-                        out[j] = f"({nxt}"
-                    elif cur in {"$", "€", "£", "₹", "¥"} and nxt.startswith("("):
-                        out[j] = f"({cur}{nxt[1:]}"
+                if nxt in {"—", "–", "-"} and cur in _CURRENCIES:
+                    out[i] = ""
+                elif nxt == "(" and cur in _CURRENCIES:
+                    out[j] = f"({cur}"
+                    out[i] = ""
+                elif cur == "(" and nxt in _CURRENCIES:
+                    out[j] = f"({nxt}"
+                    out[i] = ""
+                elif cur in _CURRENCIES and nxt.startswith("("):
+                    out[j] = f"({cur}{nxt[1:]}"
+                    out[i] = ""
+                elif nxt in {"(", "—", "–", "-"} or re.match(r"^(?:[$€£₹¥]|\(?[\d,]+(?:\.\d+)?\)?)", nxt):
+                    if cur in {"$(", "€(", "£(", "₹(", "¥("}:
+                        out[j] = f"({cur[0]}{nxt}"
                     else:
                         out[j] = f"{cur}{nxt}"
                     out[i] = ""
@@ -2224,6 +2324,9 @@ def _extract_chart_from_figure(fig: Tag, heading_ctx: str) -> tuple[str, str, li
     if has_canvas and not lines:
         lines.append("Canvas chart detected; underlying values were not exposed in static DOM.")
         partial = True
+    elif not lines:
+        # Empty placeholder container (e.g., <div id="wind-chart" data-values="..."> handled as embedded JSON).
+        return None
     elif not any(re.search(r"\d", ln) for ln in lines):
         partial = True
 
@@ -2275,11 +2378,88 @@ def _assign_stable_id(
     return candidate
 
 
+def _split_oversized_line(line: str, max_tokens: int) -> list[str]:
+    """Split a single oversized paragraph or list item at natural boundaries (sentences/clauses/words)."""
+    if estimate_tokens(line) <= max_tokens:
+        return [line]
+
+    # Prefer newlines first, then quote-aware sentence boundaries.
+    segments: list[str] = []
+    for para in line.split("\n"):
+        para = para.strip()
+        if not para:
+            continue
+        if estimate_tokens(para) <= max_tokens:
+            segments.append(para)
+        else:
+            segments.extend(_split_sentences_quote_aware(para))
+
+    out: list[str] = []
+    cur: list[str] = []
+    cur_tok = 0
+
+    def _flush():
+        nonlocal cur, cur_tok
+        if cur:
+            out.append(" ".join(cur))
+            cur = []
+            cur_tok = 0
+
+    for seg in segments:
+        st = estimate_tokens(seg)
+        if st > max_tokens:
+            _flush()
+            # Fall back to semicolon / comma clause boundaries before hard word slicing.
+            clauses = re.split(r"(?<=[;,])\s+", seg)
+            c_buf: list[str] = []
+            c_tok = 0
+            for cl in clauses:
+                ct = estimate_tokens(cl)
+                if ct > max_tokens:
+                    if c_buf:
+                        out.append(" ".join(c_buf))
+                        c_buf = []
+                        c_tok = 0
+                    words = cl.split()
+                    w_buf: list[str] = []
+                    w_tok = 0
+                    for w in words:
+                        wt = estimate_tokens(w) + 1
+                        if w_buf and w_tok + wt > max_tokens:
+                            out.append(" ".join(w_buf))
+                            w_buf = [w]
+                            w_tok = wt
+                        else:
+                            w_buf.append(w)
+                            w_tok += wt
+                    if w_buf:
+                        out.append(" ".join(w_buf))
+                elif c_buf and c_tok + ct > max_tokens:
+                    out.append(" ".join(c_buf))
+                    c_buf = [cl]
+                    c_tok = ct
+                else:
+                    c_buf.append(cl)
+                    c_tok += ct
+            if c_buf:
+                out.append(" ".join(c_buf))
+            continue
+        if cur and cur_tok + st > max_tokens:
+            _flush()
+        cur.append(seg)
+        cur_tok += st
+    _flush()
+    return out or [line]
+
+
 def _split_long_lines(lines: list[str], max_tokens: int) -> list[list[str]]:
+    expanded: list[str] = []
+    for line in lines:
+        expanded.extend(_split_oversized_line(line, max_tokens))
     chunks: list[list[str]] = []
     cur: list[str] = []
     cur_tokens = 0
-    for line in lines:
+    for line in expanded:
         lt = estimate_tokens(line)
         if cur and cur_tokens + lt > max_tokens:
             chunks.append(cur)
@@ -2293,15 +2473,22 @@ def _split_long_lines(lines: list[str], max_tokens: int) -> list[list[str]]:
     return chunks
 
 
-def extract_document_from_html(html: str, url: str) -> ParsedDocument:
-    """Parse HTML into structured, sanitized, stably addressed slices."""
-    raw_soup = BeautifulSoup(html, "lxml")
+def extract_document_from_html(
+    html: str,
+    url: str,
+    *,
+    pre_soup: BeautifulSoup | None = None,
+    pre_ld: tuple[str | None, list[dict[str, str]]] | None = None,
+    pre_next: list[dict[str, str]] | None = None,
+) -> ParsedDocument:
+    """Parse HTML into structured, sanitized, stably addressed slices (single-pass when pre_soup supplied)."""
+    raw_soup = pre_soup if pre_soup is not None else BeautifulSoup(html, "lxml")
 
     # Extract embedded metadata and structured JSON before stripping <script> tags.
-    ld_date, ld_comments = _extract_ld_json(raw_soup)
+    ld_date, ld_comments = pre_ld if pre_ld is not None else _extract_ld_json(raw_soup)
     embedded_charts = _extract_embedded_charts(raw_soup)
-    next_items = _extract_next_data_text(raw_soup)
-    is_login = _looks_like_login_wall(html)
+    next_items = pre_next if pre_next is not None else _extract_next_data_text(raw_soup)
+    is_login = _looks_like_login_wall(html, soup=raw_soup)
 
     saw_hidden_injection = _strip_hidden_and_chrome(raw_soup)
     doc_warnings: list[dict[str, str]] = []
@@ -2336,6 +2523,7 @@ def extract_document_from_html(html: str, url: str) -> ParsedDocument:
 
     slices: list[SliceData] = []
     used_ids: set[str] = set()
+    seen_prose_sigs: set[str] = set()
     heading_stack: list[tuple[int, str]] = []
     pending_lines: list[str] = []
     pending_unit_hint: str = ""
@@ -2701,6 +2889,12 @@ def extract_document_from_html(html: str, url: str) -> ParsedDocument:
                         pending_quoted += qtc
                         continue
                     prefix_md = "> " if name == "blockquote" and not txt.startswith("[Quoted") else ""
+                    # Deduplicate exact repeated boilerplate prose (>= 55 chars) outside user replies/quotes.
+                    if not in_user and not in_quote and len(txt) >= 55 and "[quarantined" not in txt:
+                        psig = hashlib.sha256(txt.lower().encode("utf-8")).hexdigest()[:16]
+                        if psig in seen_prose_sigs:
+                            continue
+                        seen_prose_sigs.add(psig)
                     pending_lines.append(f"{prefix_md}{txt}")
                     pending_quarantined += qc
                     pending_quoted += qtc
@@ -3079,9 +3273,74 @@ def _load_document(
     if cached is not None:
         return cached
 
+    # Single-flight coalescing so concurrent /inspect + /open calls share one fetch/render.
+    leader = False
+    with _IN_FLIGHT_LOCK:
+        cached_now = _cache_get(cache_key)
+        if cached_now is not None:
+            return cached_now
+        entry = _IN_FLIGHT.get(cache_key)
+        if entry is None:
+            event = threading.Event()
+            box: list[ParsedDocument | BaseException] = []
+            _IN_FLIGHT[cache_key] = (event, box)
+            leader = True
+    if not leader:
+        event, box = entry  # type: ignore[misc]
+        event.wait(timeout=CALL_BUDGET_SECONDS)
+        if box:
+            outcome = box[0]
+            if isinstance(outcome, BaseException):
+                raise outcome
+            return outcome
+        cached = _cache_get(cache_key)
+        if cached is not None:
+            return cached
+
+    deadline = time.monotonic() + CALL_BUDGET_SECONDS
     try:
+        doc = _fetch_and_parse_document(
+            target_url,
+            canonical,
+            cache_key,
+            account=account,
+            allow_private=allow_private,
+            enable_browser=enable_browser,
+            deadline=deadline,
+        )
+        if leader:
+            with _IN_FLIGHT_LOCK:
+                _, box = _IN_FLIGHT[cache_key]
+                box.append(doc)
+        return doc
+    except BaseException as exc:
+        if leader:
+            with _IN_FLIGHT_LOCK:
+                _, box = _IN_FLIGHT[cache_key]
+                box.append(exc)
+        raise
+    finally:
+        if leader:
+            with _IN_FLIGHT_LOCK:
+                ev, _ = _IN_FLIGHT.pop(cache_key, (None, None))
+            if ev is not None:
+                ev.set()
+
+
+def _fetch_and_parse_document(
+    target_url: URL,
+    canonical: str,
+    cache_key: tuple[str, str],
+    *,
+    account: dict[str, str] | None,
+    allow_private: bool,
+    enable_browser: bool,
+    deadline: float,
+) -> ParsedDocument:
+    try:
+        http_budget = max(3.0, min(HTTP_TIMEOUT_SECONDS, deadline - time.monotonic() - 1.5))
         final_url, status, ctype, charset, body, used_login, session_cookie = _run_async(
-            _fetch_http(target_url, account=account, allow_private=allow_private)
+            _fetch_http(target_url, account=account, allow_private=allow_private, timeout_seconds=http_budget)
         )
     except ExtractError:
         raise
@@ -3102,9 +3361,21 @@ def _load_document(
     if status >= 400 and _looks_like_bot_challenge(status, raw_text):
         raise ExtractError("blocked", "Page is protected by an access or bot challenge.")
     if status == 401 or (status == 403 and _looks_like_login_wall(raw_text)):
-        if enable_browser and account and account.get("username") and account.get("password") and account.get("login_url"):
+        remaining_ms = int((deadline - time.monotonic() - 1.5) * 1000)
+        if (
+            enable_browser
+            and remaining_ms >= 3000
+            and account
+            and account.get("username")
+            and account.get("password")
+            and account.get("login_url")
+            and _origin_matches_login(target_url, account, allow_private=allow_private)
+        ):
             spa_res = _login_and_render_with_playwright(
-                target_url, account=account, allow_private=allow_private
+                target_url,
+                account=account,
+                allow_private=allow_private,
+                timeout_ms=remaining_ms,
             )
             if spa_res is not None:
                 _, rendered_html = spa_res
@@ -3167,13 +3438,32 @@ def _load_document(
     if _looks_like_bot_challenge(status, raw_text):
         raise ExtractError("blocked", "Page is protected by an access or bot challenge.")
 
-    # Parse static HTML first.
-    doc = extract_document_from_html(raw_text, canonical)
+    # Apollo single-pass HTML parse: inspect structured hydration & dynamic need BEFORE mutating DOM.
+    raw_soup = BeautifulSoup(raw_text, "lxml")
+    ld_date, ld_comments = _extract_ld_json(raw_soup)
+    next_items = _extract_next_data_text(raw_soup)
+    is_login_static = _looks_like_login_wall(raw_text, soup=raw_soup)
+    structured_reply_count = len(ld_comments) + len(next_items)
+    needs_browser = (
+        enable_browser
+        and not is_login_static
+        and _needs_browser_render(raw_text, soup=raw_soup, structured_reply_count=structured_reply_count)
+    )
+
+    doc = extract_document_from_html(
+        raw_text,
+        canonical,
+        pre_soup=raw_soup,
+        pre_ld=(ld_date, ld_comments),
+        pre_next=next_items,
+    )
 
     # If static HTML shows a JS login wall and authorized credentials are supplied, try browser login.
+    remaining_ms = int((deadline - time.monotonic() - 1.5) * 1000)
     if (
         enable_browser
         and doc.is_login_wall
+        and remaining_ms >= 3000
         and account
         and account.get("username")
         and account.get("password")
@@ -3181,7 +3471,10 @@ def _load_document(
         and _origin_matches_login(target_url, account, allow_private=allow_private)
     ):
         spa_res = _login_and_render_with_playwright(
-            target_url, account=account, allow_private=allow_private
+            target_url,
+            account=account,
+            allow_private=allow_private,
+            timeout_ms=remaining_ms,
         )
         if spa_res is not None:
             _, rendered_html = spa_res
@@ -3189,27 +3482,39 @@ def _load_document(
             if not rendered_doc.is_login_wall and rendered_doc.slices:
                 doc = rendered_doc
 
-    # Render dynamic JS shell / missing forum replies with Playwright when needed.
-    if enable_browser and not doc.is_login_wall and _needs_browser_render(raw_text):
-        rendered = _render_with_playwright(
-            final_url,
-            account=account if not used_login and final_url.origin() == target_url.origin() else None,
-            allow_private=allow_private,
-            session_cookie=session_cookie if used_login and final_url.origin() == target_url.origin() else "",
-        )
-        if rendered is not None:
-            _, rendered_html = rendered
-            rendered_doc = extract_document_from_html(rendered_html, canonical)
-            # Keep whichever DOM has richer extracted content.
-            if sum(s.tokens for s in rendered_doc.slices) >= sum(s.tokens for s in doc.slices):
-                doc = rendered_doc
+    # Bounded Playwright fallback only when static HTML + structured data actually need rendering.
+    if needs_browser and not doc.is_login_wall:
+        remaining_ms = int((deadline - time.monotonic() - 1.5) * 1000)
+        if remaining_ms >= 2500:
+            rendered = _render_with_playwright(
+                final_url,
+                account=account if not used_login and final_url.origin() == target_url.origin() else None,
+                allow_private=allow_private,
+                session_cookie=session_cookie if used_login and final_url.origin() == target_url.origin() else "",
+                timeout_ms=remaining_ms,
+            )
+            if rendered is not None:
+                _, rendered_html = rendered
+                rendered_doc = extract_document_from_html(rendered_html, canonical)
+                if sum(s.tokens for s in rendered_doc.slices) >= sum(s.tokens for s in doc.slices):
+                    doc = rendered_doc
+            else:
+                doc.warnings = dedupe_warnings(
+                    doc.warnings
+                    + [
+                        make_warning(
+                            "partial",
+                            "Page appears to require JavaScript rendering, and headless browser rendering is unavailable.",
+                        )
+                    ]
+                )
         else:
             doc.warnings = dedupe_warnings(
                 doc.warnings
                 + [
                     make_warning(
                         "partial",
-                        "Page appears to require JavaScript rendering, and headless browser rendering is unavailable.",
+                        "Skipped dynamic browser rendering to stay within the request time limit.",
                     )
                 ]
             )
