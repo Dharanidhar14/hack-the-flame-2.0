@@ -1,0 +1,7 @@
+<!DOCTYPE html><html><head><title>PostgreSQL Tuning Thread</title></head><body>
+  <header><nav>Forum Home | Login | Search</nav></header>
+  <article id="post-1"><h2>OP: Slow WAL checkpoints</h2><p>Seeing write spikes every 5 minutes on NVMe RAID.</p></article>
+  <article id="post-2"><h2>Reply by dba_maya</h2><div>Set <code>max_wal_size</code> to <span>16GB</span> and <code>checkpoint_completion_target</code> to <span>0.9</span>.</div></article>
+  <article id="post-3"><h2>Reply by ops_raj</h2><p>Also monitor pg_stat_bgwriter counters after restart.</p></article>
+  <article id="post-4"><h2>Reply by kernel_li</h2><div>Confirmed fix: raising <code>shared_buffers</code> to <span>32GB</span> cut p99 latency from 480ms to <span>19ms</span>.</div></article>
+</body></html>
