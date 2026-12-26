@@ -16,6 +16,9 @@ from starlette.concurrency import run_in_threadpool
 from search import SearchError, find
 
 app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None)
+# The engine request carries no per-call deadline. Leave time for transport
+# and JSON encoding within the benchmark's default 20 seconds.
+CALL_TIMEOUT = 18
 
 
 class Account(BaseModel):
@@ -78,7 +81,7 @@ def reply(data: dict, limit_kib: int) -> JSONResponse:
 @app.post("/find")
 async def find_sources(request: FindRequest):
     try:
-        async with asyncio.timeout(18):
+        async with asyncio.timeout(CALL_TIMEOUT):
             return reply(await find(request.model_dump(exclude_unset=True)), 64)
     except SearchError as exc:
         return error(exc.code, str(exc))
@@ -95,11 +98,14 @@ async def extract_response(function: str, request: AgentRequest, limit_kib: int)
         if handler is None:
             return error("unsupported", "Extraction handler is unavailable.")
         payload = request.model_dump(exclude_unset=True)
-        if inspect.iscoroutinefunction(handler):
-            result = await handler(payload)
-        else:
-            result = await run_in_threadpool(handler, payload)
-        return reply(result, limit_kib)
+        async with asyncio.timeout(CALL_TIMEOUT):
+            if inspect.iscoroutinefunction(handler):
+                result = await handler(payload)
+            else:
+                result = await run_in_threadpool(handler, payload)
+            return reply(result, limit_kib)
+    except TimeoutError:
+        return error("internal", "Page extraction timed out.")
     except ModuleNotFoundError as exc:
         if exc.name == "extract":
             return error("unsupported", "Page extraction is not installed.")

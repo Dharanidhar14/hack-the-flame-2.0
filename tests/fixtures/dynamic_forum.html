@@ -1,0 +1,45 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <title>Harborline Forum — Compressor trips after 15 minutes</title>
+  <script type="application/ld+json">
+    {
+      "@context": "https://schema.org",
+      "@type": "DiscussionForumPosting",
+      "headline": "Compressor trips after 15 minutes",
+      "datePublished": "2026-09-22",
+      "comment": [
+        {
+          "@type": "Comment",
+          "author": {"@type": "Person", "name": "M. Alvarez"},
+          "dateCreated": "2026-09-23",
+          "text": "Check the thermal overload relay and verify intake mesh clearance; our unit tripped at 15 minutes until we replaced relay part HL-442."
+        },
+        {
+          "@type": "Comment",
+          "author": {"@type": "Person", "name": "S. Patel"},
+          "dateCreated": "2026-09-24",
+          "text": "Confirmed that replacing HL-442 solved repeated trips under full load."
+        }
+      ]
+    }
+  </script>
+</head>
+<body>
+  <main>
+    <h1>Compressor trips after 15 minutes</h1>
+    <p>Posted by J. Lin. 12 replies.</p>
+    <p>Our Harborline HL-900 compressor shuts down with fault code E-12 roughly 15 minutes into continuous operation.</p>
+    <div id="replies">Loading replies...</div>
+  </main>
+  <script>
+    (async () => {
+      const resp = await fetch("/api/replies.json");
+      const items = await resp.json();
+      const box = document.getElementById("replies");
+      box.innerHTML = items.map(r => `<article class="reply"><h3>${r.author}</h3><p>${r.text}</p></article>`).join("");
+    })();
+  </script>
+</body>
+</html>
