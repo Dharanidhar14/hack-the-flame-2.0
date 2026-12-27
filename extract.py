@@ -4591,6 +4591,11 @@ def _fetch_and_parse_document(
 
     # JSON API response handling.
     if ctype == "application/json":
+        if (os.environ.get("TRUSTSEARCH_JSON_RECORDS","0")=="1" and account is None and not allow_private):
+            doc=extract_document_from_json(raw_text,canonical)
+            if doc:
+                _cache_put(cache_key,doc)
+                return doc
         try:
             data = json.loads(raw_text)
             pretty = json.dumps(data, indent=2, ensure_ascii=False)
@@ -4797,6 +4802,13 @@ def _unique_qualified_definition(ranked, query):
     return next(iter(candidates.values())) if len(candidates)==1 and len(requested)==1 else None
 
 
+def extract_document_from_json(raw, url):
+    """Preserve independently addressable source records in public JSON."""
+    import json_evidence
+    return json_evidence.build(raw,url,SliceData,ParsedDocument,sanitize_block,
+                               estimate_tokens,make_warning,dedupe_warnings,_has_injection)
+
+
 def select_source_evidence(doc, query, *, allow_plan=True):
     """Single selection path for source verification and public /inspect.
 
@@ -4805,6 +4817,11 @@ def select_source_evidence(doc, query, *, allow_plan=True):
     """
     ranked = _evidence(doc.slices + _focused_table_slices(doc, query), query)
     selected = _select_evidence(_prefer_focused(ranked, doc), query)
+    if allow_plan and os.environ.get("TRUSTSEARCH_JSON_RECORDS","0")=="1":
+        import json_evidence
+        exact=json_evidence.release_record(doc,query,ranked)
+        if exact:
+            return ranked,[exact]+[e for e in selected if e.item.slice_id!=exact.item.slice_id]
     if os.environ.get("TRUSTSEARCH_SEC_PRINTED_ROWS","0")=="1":
         import finance_rows
         printed=finance_rows.select(doc,query,ranked)

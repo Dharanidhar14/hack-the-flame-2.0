@@ -2608,6 +2608,20 @@ async def find(request: dict) -> dict:
                                 diagnostics.retrieval(1,1,1)
                                 return {"results":[{"url":lead.url,"title":p.title[:150],"date":p.stamp.isoformat(),
                                     "trust":source_trust(URL(lead.url),p.title,True),"why":detail}]}
+                        # An official distribution JSON index is itself a
+                        # source, not a guessed announcement. Its precise
+                        # selected record stays independently addressable.
+                        row=getattr(lead,"patch_release",None)
+                        if (os.environ.get("TRUSTSEARCH_JSON_RECORDS","0")=="1" and row
+                                and row.project=="node"
+                                and (max_age is None or age is not None and 0<=age<=max_age)):
+                            index_url=patch_catalog.INDEX[row.project]
+                            title="Node.js official distribution release index"
+                            why=f"Official JSON index: version v{row.number}; date {row.stamp.isoformat()}."
+                            diagnostics.search_outcome(reason="ok",official_hits=1,official_sources=1)
+                            diagnostics.retrieval(1,1,1)
+                            return {"results":[{"url":index_url,"title":title,"date":row.stamp.isoformat(),
+                                "trust":source_trust(URL(index_url),title,True),"why":why}]}
             off_deadline = min(deadline - 5.0, time.monotonic() + 4.5)
             names = () if "account" in request or "source" in request else api_catalog.symbols(query)
             catalog = await api_catalog.lookup(session, names, off_deadline, _search_user_agent())
