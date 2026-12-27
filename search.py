@@ -716,30 +716,66 @@ def read_page(html: str, catalog_symbol: str = "") -> Page:
     return page
 
 
+_SUPPLIED_RAW_LIMIT = 500
+_INDEX_GENERIC_LABELS = frozenset({
+    "read more", "learn more", "view", "view details", "details", "open",
+    "click here", "more", "overview", "link",
+})
+
+
+def _listing_text(tag, limit: int) -> str:
+    # A large result container can be shared by hundreds of links. Stop
+    # collecting text at the existing field bound instead of traversing it all.
+    parts = []
+    remaining = limit
+    for value in tag.stripped_strings:
+        if remaining <= 0:
+            break
+        piece = value[:remaining]
+        parts.append(piece)
+        remaining -= len(piece) + 1
+    return " ".join(parts)
+
+
 def discovery_rows(base: str, body: str) -> list[dict]:
     if body.lstrip().startswith(("{", "[")):
         data = json.loads(body)
         if isinstance(data, dict):
-            data = data.get("results", data.get("items", data.get("hits", [])))
+            # Only recognize conventional result envelopes at a bounded depth,
+            # not nested metadata, arbitrary fields, or executable content.
+            keys = ("results", "items", "hits")
+            data = next((data[k] for k in keys if k in data), data.get("data", []))
+            if isinstance(data, dict):
+                data = next((data[k] for k in keys if k in data), [])
         if not isinstance(data, list):
             raise ValueError("Invalid search response")
-        return [row for row in data if isinstance(row, dict)]
+        return [row for row in data[:_SUPPLIED_RAW_LIMIT] if isinstance(row, dict)]
 
     soup = visible_html(body)
     rows = []
-    for link in soup.select("a[href]"):
+    dates = {}
+    # The former 100 raw-anchor cap let duplicate/invalid links hide later
+    # valid results. Scan a finite window; ranking still fetches only 14.
+    for link in soup.find_all("a", href=True, limit=_SUPPLIED_RAW_LIMIT):
         href = link["href"]
-        if not href or href.startswith("#"):
+        if not isinstance(href, str) or not href or href.startswith("#"):
+            continue
+        try:
+            address = urljoin(base, href)
+        except (ValueError, UnicodeError):
             continue
         parent = link.find_parent(["article", "li", "tr"]) or link.parent
+        stamp = None
+        if parent.name in {"article", "li", "tr"}:
+            if id(parent) not in dates:
+                dates[id(parent)] = page_date(parent)
+            stamp = dates[id(parent)]
         rows.append({
-            "url": urljoin(base, href),
-            "title": link.get_text(" ", strip=True),
-            "snippet": parent.get_text(" ", strip=True)[:700],
-            "date": page_date(parent) if parent.name in {"article", "li", "tr"} else None,
+            "url": address,
+            "title": _listing_text(link, 150),
+            "snippet": _listing_text(parent, 700),
+            "date": stamp,
         })
-        if len(rows) == 100:
-            break
     return rows
 
 
@@ -842,9 +878,9 @@ def source_key(url: URL) -> URL:
     return url.with_fragment(None).without_query_params(*tracking)
 
 
-def candidates(rows: list[dict], base: str) -> list[Candidate]:
+def candidates(rows: list[dict], base: str, *, supplied_index: bool = False) -> list[Candidate]:
     found = {}
-    for row in rows[:100]:
+    for row in rows[:_SUPPLIED_RAW_LIMIT if supplied_index else 100]:
         address = row.get("url") or row.get("href") or row.get("link")
         if not isinstance(address, str) or not address.strip():
             continue
@@ -855,16 +891,39 @@ def candidates(rows: list[dict], base: str) -> list[Candidate]:
             continue
         if INSTRUCTION.search(clean(unquote(address).replace("-", " ").replace("_", " "))):
             continue
-        title = clean(str(row.get("title") or row.get("name") or url.host))
-        summary = clean(str(row.get("snippet") or row.get("body") or row.get("description") or "")[:1000])
+        headline = row.get("headline") if supplied_index and isinstance(row.get("headline"), str) else ""
+        listing_summary = row.get("summary") if supplied_index and isinstance(row.get("summary"), str) else ""
+        title = clean(str(row.get("title") or row.get("name") or headline or url.host))
+        summary = clean(str(row.get("snippet") or row.get("body") or row.get("description") or listing_summary or "")[:1000])
         if INSTRUCTION.search(title) or _has_injection(title):
             title = url.host
         if INSTRUCTION.search(summary) or _has_injection(summary):
             summary = ""
         stamp = row.get("date") or row.get("published_at") or row.get("updated_at")
+        if not stamp and supplied_index and isinstance(row.get("modified_at"), str):
+            stamp = row["modified_at"]
         published = stamp if isinstance(stamp, date) else as_date(stamp)
         key = source_key(url)
-        found.setdefault(key, Candidate(address, title[:150], summary, published))
+        candidate = Candidate(address, title[:150], summary, published)
+        if not supplied_index:
+            found.setdefault(key, candidate)
+            continue
+        old = found.get(key)
+        if old is None:
+            found[key] = candidate
+            continue
+        # Keep the original URL (including all signed parameters) and date;
+        # only enrich missing/generic metadata after normal sanitization.
+        generic = _INDEX_GENERIC_LABELS | {url.host.casefold()}
+        old_title = old.title.strip().casefold()
+        new_title = candidate.title.strip().casefold()
+        improved_title = (candidate.title if old_title in generic and new_title not in generic
+                          and len(topic_words(candidate.title)) >= 2 else old.title)
+        old_summary = old.summary.strip().casefold()
+        improved_summary = (candidate.summary if (not old_summary or old_summary in generic
+                            or old_summary == old_title) and candidate.summary
+                            and candidate.summary.strip().casefold() not in generic else old.summary)
+        found[key] = Candidate(old.url, improved_title, improved_summary, old.published)
     return list(found.values())
 
 
@@ -1847,7 +1906,7 @@ async def find(request: dict) -> dict:
                     async with asyncio.timeout(fetch_budget):
                         base, body = await download(session, address, account)
                 rows = await asyncio.to_thread(discovery_rows, base, body)
-                leads = candidates(rows, base)
+                leads = candidates(rows, base, supplied_index=True)
             except _AccessDeniedError as exc:
                 diagnostics.search_outcome(reason="access_denied")
                 raise SearchError("blocked", str(exc), reason="access_denied") from exc
