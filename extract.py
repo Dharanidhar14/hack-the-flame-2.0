@@ -3986,6 +3986,9 @@ class _Evidence:
     score: float = 0.0
     matched_rows: int = 0
     row_anchors: set[str] = field(default_factory=set)
+    best_sent_hits: set[str] = field(default_factory=set)
+    best_sent_len: int = 0
+    non_majority: bool = False
 
 
 _CODE_QUERY = re.compile(
@@ -4032,6 +4035,15 @@ def _evidence(slices: list[SliceData], query: str) -> list[_Evidence]:
     symbol_cooccurrence = set()
     symbol_frequency = Counter()
     non_year = {t for t in terms if not _YEAR.fullmatch(t)}
+    _opinion_non_maj_re = re.compile(
+        r"(?:\b(?:Mr\.?\s+)?Justice\s+[A-Z][A-Za-z]+(?:,\s+with\s+whom[^.]{0,120})?,\s+(?:dissenting|concurring)\b|"
+        r"\b(?:dissenting|concurring)\s+opinion\b|\bI\s+(?:respectfully\s+)?dissent\b|"
+        r"\bIn\s+joining\s+the\s+Court['\u2019]s\s+opinion\b|"
+        r"\bmy\s+Brother\s+[A-Z]+['\u2019]s\s+concurring\s+opinion\b)",
+        re.I,
+    )
+    _asks_non_majority = bool(re.search(r"\b(?:dissent|dissenting|concur|concurring|syllabus)\b", query, re.I))
+    _in_non_majority_series: set[str] = set()
     for sl in slices:
         hits = set(_terms(sl.title)) & terms
         focus = set()
@@ -4039,8 +4051,19 @@ def _evidence(slices: list[SliceData], query: str) -> list[_Evidence]:
         best = 0
         matched_rows = 0
         row_anchors: set[str] = set()
+        best_sent_hits: set[str] = set()
+        best_sent_len = 0
         header_seen = False
         shared_terms: set[str] = set(_terms(sl.title))
+        base_series = re.sub(r"-part-\d+$", "", sl.slice_id)
+        is_non_maj = False
+        if sl.kind != "table" and not _asks_non_majority:
+            if _opinion_non_maj_re.search(sl.content):
+                is_non_maj = True
+                if "-part-" in sl.slice_id:
+                    _in_non_majority_series.add(base_series)
+            elif "-part-" in sl.slice_id and base_series in _in_non_majority_series:
+                is_non_maj = True
         for line in sl.content.splitlines():
             if not line or line.startswith(("##", "[quarantined", "[Provenance:")):
                 continue
@@ -4066,6 +4089,20 @@ def _evidence(slices: list[SliceData], query: str) -> list[_Evidence]:
             weight = len(matched) + len(anchors) + bool(re.search(r"\d", line))
             if row and anchors and " " + " ".join(_terms(first)) + " " in query_text:
                 weight += 2
+            if not row and sl.kind != "table" and len(matched) >= 2:
+                for sent in re.split(r'(?<=[.!?;])\s+(?=[A-Z"\'\u201c])', line):
+                    s_clean = sent.strip()
+                    if not s_clean or s_clean.endswith("?"):
+                        continue
+                    s_words = _terms(s_clean)
+                    if not s_words or len(s_words) > 75:
+                        continue
+                    s_hits = (set(s_words) - shared_terms) & non_year
+                    if len(s_hits) > len(best_sent_hits) or (
+                        len(s_hits) == len(best_sent_hits) and len(s_hits) >= 2 and (best_sent_len == 0 or len(s_words) < best_sent_len)
+                    ):
+                        best_sent_hits = s_hits
+                        best_sent_len = len(s_words)
             if weight > best:
                 best = weight
                 focus = matched
@@ -4074,7 +4111,10 @@ def _evidence(slices: list[SliceData], query: str) -> list[_Evidence]:
                         and ("(part " in sl.title or sl.title.casefold() in _GENERIC_HEADINGS)
                         and not _has_injection(line)):
                     label = line
-        rows.append(_Evidence(sl, hits, focus, label, matched_rows=matched_rows, row_anchors=row_anchors))
+        rows.append(_Evidence(
+            sl, hits, focus, label, matched_rows=matched_rows, row_anchors=row_anchors,
+            best_sent_hits=best_sent_hits, best_sent_len=best_sent_len, non_majority=is_non_maj,
+        ))
         if code_symbols:
             body = "\n".join(line for line in sl.content.splitlines()
                              if not line.startswith(("##", "[quarantined", "[Provenance:")))
@@ -4156,6 +4196,18 @@ def _evidence(slices: list[SliceData], query: str) -> list[_Evidence]:
             and not (code_symbols and symbol_hits.get(id(sl)))
         ):
             score *= 0.85
+        if sl.kind != "table" and not code_symbols and len(evidence.best_sent_hits) >= 2:
+            non_title_q = non_year - title
+            if non_title_q:
+                sent_idf = sum(
+                    idf.get(t, 0.0) * (0.15 if (len(t) == 1 and t.isalpha()) else 1.0)
+                    for t in evidence.best_sent_hits
+                )
+                compact_factor = 1.0 if evidence.best_sent_len <= 32 else 0.7
+                sent_ratio = len(evidence.best_sent_hits) / len(non_title_q)
+                score += min(3.2, compact_factor * (0.55 * sent_idf + 1.4 * sent_ratio))
+        if evidence.non_majority and not _asks_non_majority:
+            score *= 0.80
         if "[Provenance: user-submitted content]" in sl.content:
             score *= 0.7
         evidence.score = score
