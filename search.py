@@ -14,7 +14,7 @@ import threading
 import time
 import unicodedata
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import date, datetime, timezone
 from functools import lru_cache
 from itertools import zip_longest
@@ -356,6 +356,7 @@ class Page:
     final_url: str = ""
     truncated: bool = False
     catalog_symbol: str = ""
+    catalog_passages: list[Passage] = field(default_factory=list)
 
 
 def public_socket(address):
@@ -707,6 +708,11 @@ def read_page(html: str, catalog_symbol: str = "") -> Page:
                     and not INSTRUCTION.search(label + " " + text)
                     and not _has_injection(label + " " + text)):
                 page.catalog_symbol = catalog_symbol
+                # Only the actual signature's own visible definition can support
+                # a clause-specific rescue. Do not use unrelated page sections.
+                page.catalog_passages = [Passage(p.text[:2000], catalog_symbol, p.columns)
+                    for p in visible_passages(definition)
+                    if not _has_injection(p.context) and not INSTRUCTION.search(p.context)][:64]
     return page
 
 
@@ -1637,6 +1643,49 @@ def _catalog_verified(name, page, hit):
     return page.catalog_symbol == name
 
 
+def _catalog_local_results(query, role, max_age, catalog, leads, pages):
+    if len(catalog) != 2:
+        return []
+    names = tuple(catalog.values())
+    # Exactly two explicitly named clauses, no inferred pronouns or topics.
+    cuts = [m for m in re.finditer(r"\s+(?:and|versus|vs\.?)\s+|;\s*", query, re.I)
+            if any(n in query[:m.start()] for n in names) and any(n in query[m.end():] for n in names)]
+    if len(cuts) != 1:
+        return []
+    cut = cuts[0]
+    clauses = [query[:cut.start()].strip(), query[cut.end():].strip()]
+    matched = {}
+    for clause in clauses:
+        in_clause = [n for n in names if re.search(r"(?<![\w.])"+re.escape(n)+r"(?![\w.])", clause)]
+        if len(in_clause) != 1 or in_clause[0] in matched:
+            return []
+        matched[in_clause[0]] = clause
+    all_hits = []
+    for lead, page in zip(leads, pages):
+        name = catalog[lead.url]
+        if not page or page.catalog_symbol != name or not page.catalog_passages:
+            return []
+        clause = matched[name]
+        topic = Topic(clause)
+        body_terms = topic.terms - topic_words(name) - {"compare", "difference", "versus", "default"}
+        meaningful = {t for t in body_terms if len(t) >= 4 and not re.search(r"\d",t)}
+        if not meaningful:
+            return []
+        # Use the verified signature's own definition, retaining original stamp,
+        # canonical URL and supersession flags. The same safety gate still applies.
+        scoped = replace(page, passages=page.catalog_passages)
+        item = rank(lead, scoped, topic, role, datetime.now(timezone.utc).date(), max_age, query=clause)
+        if not item:
+            return []
+        eligible = order_results(clause, topic, [(*item, scoped)])
+        if not eligible or not _catalog_verified(name, scoped, eligible[0]):
+            return []
+        if not meaningful & topic_words(eligible[0]["why"]):
+            return []
+        all_hits.append(eligible[0])
+    return all_hits if len(all_hits)==2 else []
+
+
 async def find(request: dict) -> dict:
     deadline = time.monotonic() + FIND_TOTAL_BUDGET_SECONDS
     query = request["query"].strip()
@@ -1715,8 +1764,15 @@ async def find(request: dict) -> dict:
                 if catalog:
                     eligible = rerank(query, topic, role, max_age, False, off_leads, off_pages)
                     hits = {hit["url"]: hit for hit in eligible["results"]}
-                    off_leads = [lead for lead, page in zip(off_leads, off_pages)
-                                 if _catalog_verified(catalog[lead.url], page, hits.get(lead.url))]
+                    verified_leads = [lead for lead, page in zip(off_leads, off_pages)
+                                      if _catalog_verified(catalog[lead.url], page, hits.get(lead.url))]
+                    if len(verified_leads) != len(catalog):
+                        recovered = _catalog_local_results(query, role, max_age, catalog, off_leads, off_pages)
+                        if recovered:
+                            diagnostics.search_outcome(reason="ok", official_hits=2, official_sources=1)
+                            diagnostics.retrieval(len(off_leads), len(off_leads), sum(p is not None for p in off_pages))
+                            return {"results": recovered}
+                    off_leads = verified_leads
                     official_sufficient = len(off_leads) == len(catalog)
                 elif len(names) == 2:
                     official_sufficient = False

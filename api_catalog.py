@@ -13,13 +13,15 @@ ROOTS = {
     "scipy": ("SciPy", "https://docs.scipy.org/doc/scipy/"),
     "matplotlib": ("Matplotlib", "https://matplotlib.org/stable/"),
     "sklearn": ("scikit-learn", "https://scikit-learn.org/stable/"),
+    "sympy": ("SymPy", "https://docs.sympy.org/latest/"),
+    "pyarrow": ("Apache Arrow", "https://arrow.apache.org/docs/"),
 }
 WIRE, PLAIN = 750_000, 4_000_000
 OBJECT = re.compile(r"(?<![\w./@-])[A-Za-z]\w*(?:\.[A-Za-z]\w*)+(?![\w]|\.\w)", re.ASCII)
 PATH = re.compile(r"(?:[A-Za-z0-9_][\w.-]*/)*[A-Za-z0-9_][\w.-]*\.html", re.ASCII)
 SKIP = re.compile(r"[/@:]|\b(?:pep|python|private|internal|token|password|secret|"
                   r"version\w*|histor\w*|legacy|old\w*|previous|prior|archive\w*|"
-                  r"deprecated|before|since|release\w*|v?\d+(?:\.\d+)+|v\d+|(?:pandas|scipy|matplotlib|sklearn|scikit-learn)\s+\d+|(?:19|20)\d\d)\b", re.I)
+                  r"deprecated|before|since|release\w*|v?\d+(?:\.\d+)+|v\d+|(?:pandas|scipy|matplotlib|sklearn|scikit-learn|sympy|pyarrow)\s+\d+|(?:19|20)\d\d)\b", re.I)
 
 
 def symbols(query):
