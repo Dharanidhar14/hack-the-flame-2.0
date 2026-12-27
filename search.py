@@ -359,6 +359,7 @@ class Page:
     catalog_symbol: str = ""
     catalog_passages: list[Passage] = field(default_factory=list)
     published_month: date | None = None
+    resolved_release: tuple[str, date] | None = None
 
 
 def public_socket(address):
@@ -1560,6 +1561,14 @@ def rank(candidate: Candidate, page: Page | None, topic: Topic, role: set[str],
         # actual document month. Otherwise retain unknown exact date.
         if stamp and (stamp.year, stamp.month) != (month.year, month.month):
             stamp = None
+    if page and page.resolved_release and _RELEASE_INTENT.search(query):
+        _, released = page.resolved_release
+        cutoff = _AS_OF.search(query)
+        end = as_date(cutoff[1]) if cutoff else None
+        if released > today or (max_age and (today - released).days > max_age):
+            return None
+        if end and (released > end or (stamp and stamp > end)):
+            return None
     age_stamp = stamp or month
     age = (today - age_stamp).days if age_stamp else None
     if age is not None and age < 0:
@@ -1663,6 +1672,50 @@ def version_info(title: str, url: URL):
     return None, ()
 
 
+_RELEASE_NUMBER = re.compile(r"(?<![\w.])v?(\d+\.\d+(?:\.\d+)?)(?!\w|\.\d|-(?:rc|alpha|beta|dev|pre))", re.I)
+_RELEASE_INTENT = re.compile(r"\b(?:releases?|released|versions?)\b", re.I)
+_PREVIEW = re.compile(r"\b(?:alpha|beta|rc|pre-?release|preview|release candidate)\d*\b", re.I)
+_AS_OF = re.compile(r"\bas of\s+(\d{4}-\d\d-\d\d|[a-z]+ \d{1,2},? \d{4}|\d{1,2} [a-z]+ \d{4})\b", re.I)
+
+
+def _mark_release(lead: Candidate, page: Page) -> None:
+    """Called only for fetched official resolver results, never search listings."""
+    url = URL(lead.url)
+    if (not lead.published or not page.final_url or url.scheme != "https"
+            or source_key(URL(page.final_url)) != source_key(url)
+            or not re.search(r"/releases?/", url.path, re.I)
+            or _PREVIEW.search(page.title) or _has_injection(page.title) or INSTRUCTION.search(page.title)):
+        return
+    numbers = _RELEASE_NUMBER.findall(page.title)
+    if len(numbers) == 1 and numbers == _RELEASE_NUMBER.findall(lead.title):
+        page.resolved_release = (numbers[0], lead.published)
+
+
+def _requested_release(query: str, page: Page | None) -> bool:
+    if not page or not page.resolved_release or not _RELEASE_INTENT.search(query):
+        return False
+    version, published = page.resolved_release
+    if _PREVIEW.search(query) or published > datetime.now(timezone.utc).date():
+        return False
+    cutoff = _AS_OF.search(query)
+    if cutoff:
+        end = as_date(cutoff[1])
+        if not end or published > end or (page.published and page.published > end):
+            return False
+    elif re.search(r"\b(?:as of|current|latest|newest|today|now)\b", query, re.I):
+        return False
+    if not (words(query) & words(page.title) - {"version", "release", "released"}
+            - set(re.findall(r"\d+", page.title))):
+        return False
+    requested = set(_RELEASE_NUMBER.findall(query))
+    if re.search(r"\b(?:initial|first|original)\b", query, re.I):
+        if version.count(".") == 2 and not version.endswith(".0"):
+            return False
+        if version.endswith(".0") and version.rsplit(".", 1)[0] in requested:
+            return True
+    return version in requested if requested else bool(cutoff)
+
+
 def order_results(query: str, topic: Topic, ranked: list[tuple[float, dict, Page | None]]) -> list[dict]:
     history = bool(re.search(r"\b(?:historical|archived|superseded|previous versions?)\b", query, re.I))
     newest = {}
@@ -1674,6 +1727,8 @@ def order_results(query: str, topic: Topic, ranked: list[tuple[float, dict, Page
         requested = bool(topic.years.intersection(YEAR.findall(labels))) or any(
             version[:len(target)] == target for target in topic.versions
         )
+        historical_release = _requested_release(query, page)
+        requested = requested or historical_release
         if not (history or requested) and (
             SUPERSEDED.search(hit["title"]) or (page and page.superseded)
         ):
@@ -1682,15 +1737,15 @@ def order_results(query: str, topic: Topic, ranked: list[tuple[float, dict, Page
         if version and page and not replaced:
             newest[series] = max(newest.get(series, ()), version)
         target = page.final_url if page and page.final_url else hit["url"]
-        eligible.append((score, hit, requested, replaced, series, version, target))
+        eligible.append((score, hit, requested, replaced, series, version, target, historical_release))
 
     results = []
-    for score, hit, requested, replaced, series, version, target in eligible:
+    for score, hit, requested, replaced, series, version, target, historical_release in eligible:
         older = version < newest.get(series, ())
         if older and not replaced:
             hit["why"] = "Older version. " + hit["why"]
         stale = (older or replaced) and not (history or requested)
-        results.append(((not stale, score), hit, target))
+        results.append(((not stale, historical_release, score), hit, target))
     results.sort(key=lambda pair: pair[0], reverse=True)
     unique = {}
     for _, hit, target in results:
@@ -1829,6 +1884,14 @@ def _official_covers_request(
             for _, page in verified_pairs
             for p in page.passages
         ):
+            return False
+
+    # An older release can mention its successor in its warning. Such a
+    # reference never supplies the second document in a release comparison.
+    if _MULTI_DOC_CUE.search(query) and any(_requested_release(query, p) for _, p in verified_pairs):
+        targets = set(_RELEASE_NUMBER.findall(query))
+        resolved = {p.resolved_release[0] for _, p in verified_pairs if p.resolved_release}
+        if len(targets) > 1 and not targets <= resolved:
             return False
 
     # Explicit artifact IDs must be matched by the retrieved page's own URL or title,
@@ -1996,6 +2059,10 @@ async def find(request: dict) -> dict:
                     fetch_page(session, lead, None, deadline=off_fetch_deadline)
                     for lead in off_leads
                 ))
+                if not catalog:
+                    for lead, page in zip(off_leads, off_pages):
+                        if page:
+                            _mark_release(lead, page)
                 eligible = rerank(query, topic, role, max_age, False, off_leads, off_pages)
                 hits = {source_key(URL(hit["url"])): hit for hit in eligible["results"]}
                 verified_pairs: list[tuple[Candidate, Page]] = []
@@ -2004,9 +2071,16 @@ async def find(request: dict) -> dict:
                     hit = hits.get(source_key(URL(lead.url)))
                     if hit is None and page and page.final_url:
                         hit = hits.get(source_key(URL(page.final_url)))
-                    if page is None or page.superseded or page.replaced or not hit:
+                    if not page or not hit:
                         continue
-                    if any(marker in hit["why"] for marker in _UNVERIFIED_WHY):
+                    why = hit["why"]
+                    if _requested_release(query, page):
+                        # Keep the warning on the wire. Only the stale notice is
+                        # expected for this historical document, never other flags.
+                        why = why.removeprefix("Possibly superseded. ")
+                    elif page.superseded or page.replaced:
+                        continue
+                    if any(marker in why for marker in _UNVERIFIED_WHY):
                         continue
                     verified_pairs.append((lead, page))
                 if catalog:
