@@ -4794,6 +4794,11 @@ def select_source_evidence(doc, query, *, allow_plan=True):
             exact=next((x for x in ranked if x.item.slice_id=="official-release-proof"),None)
             if exact:
                 return ranked,[exact]+[e for e in selected if e.item.slice_id!=exact.item.slice_id]
+    if allow_plan and os.environ.get("TRUSTSEARCH_ROLE_FACETS","0")=="1":
+        import facet_evidence
+        facet=facet_evidence.select(doc,query,ranked,_has_injection,selected[0] if selected else None)
+        if facet:
+            return ranked,[facet]+[e for e in selected if e.item.slice_id!=facet.item.slice_id]
     if allow_plan and os.environ.get("TRUSTSEARCH_SHARED_PIPELINE", "0") == "1":
         exact = _unique_qualified_definition(ranked, query)
         if exact and (not selected or selected[0].item.kind == "section"):

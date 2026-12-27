@@ -1960,6 +1960,11 @@ def rank(candidate: Candidate, page: Page | None, topic: Topic, role: set[str],
     score += 1.0 * min(3, passage_role_hits) + 0.25 * min(2, title_only_role_hits)
     if role_discovery and passage_role_hits:
         score += 0.6
+    if (role_discovery and role and best and page and not page.truncated
+            and not page.replaced and not page.superseded
+            and os.environ.get("TRUSTSEARCH_ROLE_FACETS","0")=="1"):
+        import facet_evidence
+        score += facet_evidence.verified_role_bonus(candidate.url,title,query,role,page.passages,_has_injection)
     if role and page and not page_has_role_evidence:
         score *= 0.85
     if query:

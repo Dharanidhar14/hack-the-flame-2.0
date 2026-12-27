@@ -6,7 +6,7 @@ reconstruct the exact source or cold-resolve the same content ID. Bounded,
 no external inference, no authenticated page or raw query logging.
 """
 from __future__ import annotations
-import asyncio,re,time,threading
+import asyncio,re,time,threading,os
 from dataclasses import dataclass
 from urllib.parse import urlsplit
 import extract
@@ -71,10 +71,15 @@ def verify(url,html,query,previous_why=""):
             return None
         q=extract._citation_evidence_query(url,query)
         _,selected=extract.select_source_evidence(doc,q,allow_plan=True)
-        if not selected or len(selected[0].hits)<2:return None
+        if not selected:return None
         first=selected[0].item
         if any(w.get('code') in {'injection','partial'} for w in first.warnings):return None
-        why=_literal_excerpt(first,q,previous_why)
+        facet_why=""
+        if os.environ.get("TRUSTSEARCH_ROLE_FACETS","0")=="1":
+            import facet_evidence
+            facet_why=facet_evidence.literal_proof(doc,first,q,extract._split_sentences_quote_aware,extract._has_injection)
+        if len(selected[0].hits)<2 and not facet_why:return None
+        why=facet_why or _literal_excerpt(first,q,previous_why)
         # Document still helps speed /inspect even with a legitimate table
         # whose exact original search explanation remains safer.
         return Verified(doc,why,first.slice_id)
