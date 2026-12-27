@@ -357,6 +357,7 @@ class Page:
     truncated: bool = False
     catalog_symbol: str = ""
     catalog_passages: list[Passage] = field(default_factory=list)
+    published_month: date | None = None
 
 
 def public_socket(address):
@@ -606,16 +607,53 @@ def _looks_like_future_non_pub_date(tag) -> bool:
     return bool(_FUTURE_DATE_LABEL.search(" ".join(chunks)))
 
 
-def page_date(soup) -> date | None:
+def _publication_month(value) -> date | None:
+    # Month-only structured publication timestamps establish an interval, not
+    # a precise day. Use the first day internally as a conservative bound.
+    if not isinstance(value, str):
+        return None
+    m = re.fullmatch(r"(\d{4})-(\d{2})", value.strip())
+    if m:
+        try:
+            return date(int(m[1]), int(m[2]), 1)
+        except ValueError:
+            pass
+    return None
+
+
+def _reference_date(tag) -> bool:
+    """Dates within bibliographies/citations are not this page's dates."""
+    for node in (tag, *tag.parents):
+        if node.name in {"cite", "bibliography"}:
+            return True
+        if not hasattr(node, "get") or node.attrs is None:
+            continue
+        markers = {str(x).casefold() for x in node.get("class", [])}
+        markers.add(str(node.get("id", "")).casefold())
+        if markers & {"refdate", "references", "bibliography", "citation", "citations"}:
+            return True
+        if str(node.get("role", "")).casefold() in {"doc-bibliography", "doc-biblioentry"}:
+            return True
+    return False
+
+
+def page_date_details(soup) -> tuple[date | None, date | None]:
     for selector in ('meta[property="article:modified_time"]', '[itemprop="dateModified"]',
                      'meta[property="article:published_time"]', '[itemprop="datePublished"]',
                      'meta[name="date"]', 'meta[name="pubdate"]',
-                     'meta[name="DC.date.issued"]', 'meta[name="dcterms.date"]'):
+                     'meta[name="DC.date.issued"]', 'meta[name="dcterms.date"]',
+                     'time.published[datetime]', 'time[pubdate][datetime]',
+                     'time.updated[datetime]'):
         tag = soup.select_one(selector)
-        if tag:
-            stamp = as_date(tag.get("content") or tag.get("datetime") or tag.get_text())
+        if tag and not _reference_date(tag):
+            value = tag.get("content") or tag.get("datetime") or tag.get_text()
+            stamp = as_date(value)
             if stamp:
-                return stamp
+                return stamp, None
+            month = _publication_month(value)
+            if month:
+                # Do not substitute a dated reference from the bibliography.
+                return None, month
     label = re.search(
         r"\b(?:last updated|updated|published|revised|last modified|released on|posted on)(?: on)?\s*:?\s*"
         r"(\d{4}-\d\d-\d\d|[A-Za-z]{3,9} \d{1,2},? \d{4}|\d{1,2} [A-Za-z]{3,9} \d{4})",
@@ -624,15 +662,19 @@ def page_date(soup) -> date | None:
     if label:
         stamp = as_date(label[1])
         if stamp:
-            return stamp
+            return stamp, None
     for selector in ("time[datetime]", "time"):
         for tag in soup.select(selector):
-            if _looks_like_future_non_pub_date(tag):
+            if _reference_date(tag) or _looks_like_future_non_pub_date(tag):
                 continue
             stamp = as_date(tag.get("content") or tag.get("datetime") or tag.get_text())
             if stamp:
-                return stamp
-    return None
+                return stamp, None
+    return None, None
+
+
+def page_date(soup) -> date | None:
+    return page_date_details(soup)[0]
 
 
 def visible_passages(body):
@@ -697,7 +739,9 @@ def read_page(html: str, catalog_symbol: str = "") -> Page:
     opening = body.get_text(" ", strip=True)[:450]
     replaced = bool(REPLACED.search(title + " " + opening))
     superseded = bool(SUPERSESSION_NOTICE.search(opening))
-    page = Page(title, list(visible_passages(body)), page_date(soup), replaced, superseded)
+    published, published_month = page_date_details(soup)
+    page = Page(title, list(visible_passages(body)), published, replaced, superseded,
+                published_month=published_month)
     if catalog_symbol:
         signature = body.find("dt", id=catalog_symbol)
         definition = signature.find_next_sibling() if signature else None
@@ -1509,7 +1553,14 @@ def rank(candidate: Candidate, page: Page | None, topic: Topic, role: set[str],
     if INSTRUCTION.search(title) or _has_injection(title):
         title = url.host
     stamp = (page.published if page else None) or candidate.published
-    age = (today - stamp).days if stamp else None
+    month = page.published_month if page else None
+    if month and not page.published:
+        # A candidate listing may refine the day only if it agrees with the
+        # actual document month. Otherwise retain unknown exact date.
+        if stamp and (stamp.year, stamp.month) != (month.year, month.month):
+            stamp = None
+    age_stamp = stamp or month
+    age = (today - age_stamp).days if age_stamp else None
     if age is not None and age < 0:
         return None
     if max_age and (age is None or age > max_age):
