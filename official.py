@@ -42,6 +42,7 @@ GITHUB_RELEASES_TMPL = "https://api.github.com/repos/{owner}/{repo}/releases?per
 _SEC_FORM_RE = re.compile(r"\b(?:form\s+)?(10-[kq](?:/a)?|8-k|20-f|40-f|def\s*14a|s-1)\b", re.I)
 _SEC_CIK_RE = re.compile(r"\bcik[\s:#-]*(\d{1,10})\b", re.I)
 _RFC_RE = re.compile(r"\brfc[\s-]?(\d{3,5})\b", re.I)
+_US_REPORTS_RE = re.compile(r"(?<![\w.])(\d{1,3})\s+U\.\s*S\.\s+(\d{1,4})(?![\w.])", re.I)
 _PEP_RE = re.compile(r"\bpep[\s-]?(\d{1,4})\b", re.I)
 _PYTHON_RE = re.compile(r"\bpython\b|devguide\.python\.org|python\.org", re.I)
 _PYTHON_VERSION_RE = re.compile(r"\b(3\.\d{1,2}(?:\.\d{1,2})?)\b")
@@ -695,6 +696,19 @@ async def resolve_python_with_inventory(session, query, *, deadline, user_agent,
     return await resolve_python(session, query, **kwargs)
 
 
+def us_reports_candidates(query: str, candidate_cls) -> list[Any]:
+    """Resolve explicit U.S. Reports citations to public Cornell LII mirror leads.
+
+    These are leads, not claims of successful retrieval: normal page fetch
+    and evidence ranking still run, without fabricating an answer or date.
+    """
+    matches = list(dict.fromkeys((int(v), int(p)) for v, p in _US_REPORTS_RE.findall(query)
+                                  if int(v) > 0 and int(p) > 0))
+    return [candidate_cls(f"https://www.law.cornell.edu/supremecourt/text/{v}/{p}",
+                          f"{v} U.S. {p}", "U.S. Reports judicial opinion citation.")
+            for v, p in matches[:2]]
+
+
 async def resolve(
     session: aiohttp.ClientSession,
     query: str,
@@ -726,12 +740,12 @@ async def resolve(
             session, query, deadline=deadline, user_agent=user_agent,
             as_date_fn=as_date_fn, candidate_cls=candidate_cls,
         )))
-    if not tasks:
+    legal_leads = us_reports_candidates(query, candidate_cls)
+    if not tasks and not legal_leads:
         return [], []
-
     results = await asyncio.gather(*(coro for _, coro in tasks), return_exceptions=True)
-    leads: list[Any] = []
-    used: list[str] = []
+    leads: list[Any] = list(legal_leads)
+    used: list[str] = ["us_reports"] if legal_leads else []
     for (name, _), res in zip(tasks, results):
         if isinstance(res, BaseException) or not res:
             continue

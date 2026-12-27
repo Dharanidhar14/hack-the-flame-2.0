@@ -4456,6 +4456,28 @@ def _truncate_content_to_budget(content: str, max_bytes: int) -> str:
     return clipped.rstrip() + marker
 
 
+def _citation_evidence_query(url: str, query: str) -> str:
+    """For a matching U.S. Reports opinion, rank the actual claim, not its citation."""
+    try:
+        u = URL(url)
+    except ValueError:
+        return query
+    if u.scheme != "https" or u.host != "www.law.cornell.edu":
+        return query
+    path = re.fullmatch(r"/supremecourt/text/(\d{1,3})/(\d{1,4})/?", u.path)
+    if not path:
+        return query
+    cite = re.match(r"^.{0,160}?\bv\.\s+[^?;]{1,120}?,\s*(\d{1,3})\s+U\.\s*S\.\s+(\d{1,4})\s*\((?:19|20)\d\d\)\s*[.,:;]?\s*(.+)$", query, re.I | re.S)
+    if not cite or cite.group(1, 2) != path.group(1, 2):
+        return query
+    tail = cite.group(3).strip()
+    if not re.search(r"\b(?:quote|claim|holding|opinion|sentence|decisive|contradict|supported)\b", tail, re.I):
+        return query
+    if len(_terms(tail)) < 4:
+        return query
+    return tail
+
+
 def _inspect_impl(request: dict, *, allow_private: bool = False, enable_browser: bool = True) -> dict:
     if not isinstance(request, dict):
         return make_error("unsupported", "Request must be a JSON object.")
@@ -4477,8 +4499,9 @@ def _inspect_impl(request: dict, *, allow_private: bool = False, enable_browser:
     except Exception:
         return make_error("internal", "Page inspection failed.")
 
-    ranked = _evidence(doc.slices + _focused_table_slices(doc, query), query)
-    selected = _select_evidence(_prefer_focused(ranked, doc), query)
+    evidence_query = _citation_evidence_query(url, query)
+    ranked = _evidence(doc.slices + _focused_table_slices(doc, evidence_query), evidence_query)
+    selected = _select_evidence(_prefer_focused(ranked, doc), evidence_query)
     warnings = list(doc.warnings)
     if len(selected) > MAX_OUTLINE_SLICES:
         selected = selected[:MAX_OUTLINE_SLICES]
