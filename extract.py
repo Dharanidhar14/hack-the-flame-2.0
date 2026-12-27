@@ -16,6 +16,7 @@ import io
 import ipaddress
 import json
 import math
+import os
 import re
 import socket
 import ssl
@@ -4686,6 +4687,59 @@ def _citation_evidence_query(url: str, query: str) -> str:
     return tail
 
 
+def _unique_qualified_definition(ranked, query):
+    """Resolve an unambiguous class/method pair from real qualified anchors.
+
+    A class named with its original capitalization and its explicitly named
+    method should not be displaced by a sibling class or general reference.
+    If several methods are requested, leave selection to the multi-facet planner.
+    """
+    symbols=set(re.findall(r"(?<![\w.])[A-Za-z_]\w*(?![\w.])",query))
+    folded={x.casefold() for x in symbols}
+    candidates={}
+    requested=set()
+    for e in ranked:
+        item=e.item
+        if item.kind!="section" or not item.anchor or item.tokens>650 or "(" not in item.title:
+            continue
+        anchor=_safe_anchor(item.anchor)
+        parts=anchor.split(".")
+        if len(parts)<2:continue
+        owner,member=parts[-2:]
+        if not owner[:1].isupper() or owner not in symbols or member.casefold() not in folded:
+            continue
+        requested.add(anchor)
+        if len(e.hits)<2 or any(w.get("code")=="injection" for w in item.warnings):
+            continue
+        current=candidates.get(anchor)
+        if current is None or e.score>current.score:candidates[anchor]=e
+    return next(iter(candidates.values())) if len(candidates)==1 and len(requested)==1 else None
+
+
+def select_source_evidence(doc, query, *, allow_plan=True):
+    """Single selection path for source verification and public /inspect.
+
+    The proof text is selected from the sanitized source model, not a search
+    snippet, and may combine independently requested spans in the same document.
+    """
+    ranked = _evidence(doc.slices + _focused_table_slices(doc, query), query)
+    selected = _select_evidence(_prefer_focused(ranked, doc), query)
+    if allow_plan and os.environ.get("TRUSTSEARCH_SHARED_PIPELINE", "0") == "1":
+        exact = _unique_qualified_definition(ranked, query)
+        if exact and (not selected or selected[0].item.kind == "section"):
+            return ranked, [exact]+[e for e in selected if e.item.slice_id != exact.item.slice_id]
+        import passage_plan
+        order = selected[:1] + [e for e in ranked if selected and e.item is not selected[0].item]
+        plan = passage_plan.choose(doc, order, query, _terms, _split_sentences_quote_aware, _has_injection)
+        if plan:
+            pid, content = plan
+            checked = passage_plan.reconstruct(doc, pid, _split_sentences_quote_aware, _has_injection)
+            if checked and checked[1] == content:
+                title, _, inherited = checked
+                item = SliceData(pid, "section", title, content, estimate_tokens(content), warnings=inherited)
+                selected = [_Evidence(item, set(_terms(content)), set(), "", score=selected[0].score)] + selected[:2]
+    return ranked, selected
+
 def _inspect_impl(request: dict, *, allow_private: bool = False, enable_browser: bool = True) -> dict:
     if not isinstance(request, dict):
         return make_error("unsupported", "Request must be a JSON object.")
@@ -4708,8 +4762,7 @@ def _inspect_impl(request: dict, *, allow_private: bool = False, enable_browser:
         return make_error("internal", "Page inspection failed.")
 
     evidence_query = _citation_evidence_query(url, query)
-    ranked = _evidence(doc.slices + _focused_table_slices(doc, evidence_query), evidence_query)
-    selected = _select_evidence(_prefer_focused(ranked, doc), evidence_query)
+    ranked, selected = select_source_evidence(doc, evidence_query, allow_plan=account is None and "account" not in request and not allow_private)
     warnings = list(doc.warnings)
     if len(selected) > MAX_OUTLINE_SLICES:
         selected = selected[:MAX_OUTLINE_SLICES]
@@ -4767,6 +4820,12 @@ def _open_impl(request: dict, *, allow_private: bool = False, enable_browser: bo
         return make_error("internal", "Opening slice failed.")
 
     target = next((s for s in doc.slices if s.slice_id == slice_id), None)
+    if target is None and slice_id.startswith("ep1:") and account is None and "account" not in request and not allow_private:
+        import passage_plan
+        plan = passage_plan.reconstruct(doc, slice_id, _split_sentences_quote_aware, _has_injection)
+        if plan:
+            title, content, inherited = plan
+            target = SliceData(slice_id, "section", title, content, estimate_tokens(content), warnings=inherited)
     if target is None:
         target = _resolve_row_slice(doc, slice_id)
     if target is None:

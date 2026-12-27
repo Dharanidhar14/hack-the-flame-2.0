@@ -360,6 +360,7 @@ class Page:
     catalog_passages: list[Passage] = field(default_factory=list)
     published_month: date | None = None
     resolved_release: tuple[str, date] | None = None
+    proof_html: str = field(default="", repr=False)
 
 
 def public_socket(address):
@@ -2098,6 +2099,35 @@ def order_results(query: str, topic: Topic, ranked: list[tuple[float, dict, Page
 _ORIG_DOWNLOAD = download
 
 
+async def _gather_pages_until(coros, deadline):
+    """Return completed pages in input order, cancel unfinished work at deadline.
+
+    Public providers and parsers can be slow. A timed-out candidate must not
+    invalidate an already-fetched and verified candidate.
+    """
+    tasks = [asyncio.create_task(coro) for coro in coros]
+    if not tasks:
+        return []
+    try:
+        done, pending = await asyncio.wait(tasks, timeout=max(0.0, deadline-time.monotonic()))
+        for task in pending:
+            task.cancel()
+        out = []
+        for task in tasks:
+            if task not in done or task.cancelled():
+                out.append(None)
+            else:
+                try:
+                    out.append(task.result())
+                except (TimeoutError, OSError, ValueError, aiohttp.ClientError):
+                    out.append(None)
+        return out
+    finally:
+        for task in tasks:
+            if not task.done():
+                task.cancel()
+
+
 async def fetch_page(session, candidate: Candidate, account, *, deadline: float | None = None) -> Page | None:
     try:
         remaining = None if deadline is None else max(0.5, deadline - time.monotonic())
@@ -2115,6 +2145,9 @@ async def fetch_page(session, candidate: Candidate, account, *, deadline: float 
         page = await asyncio.to_thread(read_page, html)
         page.final_url = address
         page.truncated = truncated
+        if (os.environ.get("TRUSTSEARCH_SHARED_PIPELINE", "0") == "1" and account is None
+                and not truncated and len(html) <= 1_500_000 and html.lstrip().startswith("<")):
+            page.proof_html = html
         return page
     except (_AccessDeniedError, aiohttp.ClientError, OSError, ValueError, LookupError):
         return None
@@ -2401,11 +2434,11 @@ async def find(request: dict) -> dict:
             if off_leads:
                 off_leads = _merge_candidates([off_leads])
                 off_fetch_deadline = max(time.monotonic() + 0.5, min(deadline - 4.0, time.monotonic() + 4.0))
-                off_pages = await asyncio.gather(*(
+                off_pages = await _gather_pages_until((
                     _catalog_page(session, lead, off_fetch_deadline) if catalog else
                     fetch_page(session, lead, None, deadline=off_fetch_deadline)
                     for lead in off_leads
-                ))
+                ), off_fetch_deadline)
                 if not catalog:
                     for lead, page in zip(off_leads, off_pages):
                         if page:
@@ -2515,7 +2548,8 @@ async def find(request: dict) -> dict:
             leads = kept
         else:
             leads = leads[:14]
-        page_deadline = max(time.monotonic() + 0.5, deadline - 1.5)
+        # Reserve ranking/encoding time instead of extending the fetch budget.
+        page_deadline = deadline - 2.0
         to_fetch = []
         fetch_indices = []
         pages: list[Page | None] = [None] * len(leads)
@@ -2527,14 +2561,20 @@ async def find(request: dict) -> dict:
                 fetch_indices.append(idx)
                 to_fetch.append(lead)
         if to_fetch:
-            fetched = await asyncio.gather(*(
+            fetched = await _gather_pages_until((
                 fetch_page(session, lead, account if URL(lead.url).origin() == site else None, deadline=page_deadline)
                 for lead in to_fetch
-            ))
+            ), page_deadline)
             for idx, page in zip(fetch_indices, fetched):
                 pages[idx] = page
 
     diagnostics.retrieval(candidate_count, len(leads), sum(page is not None for page in pages))
     # Keep the event loop responsive to the server deadline on long documents.
-    return await asyncio.to_thread(rerank, query, topic, role, max_age,
-                                   not source and bool(hint), leads, pages)
+    result = await asyncio.to_thread(rerank, query, topic, role, max_age,
+                                     not source and bool(hint), leads, pages)
+    if (os.environ.get("TRUSTSEARCH_SHARED_PIPELINE", "0") == "1"
+            and "source" not in request and "account" not in request
+            and not tavily.query_looks_private(query)):
+        import shared_pipeline
+        result = await shared_pipeline.refine(result, query, leads, pages, deadline)
+    return result
