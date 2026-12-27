@@ -4806,6 +4806,11 @@ def select_source_evidence(doc, query, *, allow_plan=True):
             exact=next((x for x in ranked if x.item.slice_id=="official-release-proof"),None)
             if exact:
                 return ranked,[exact]+[e for e in selected if e.item.slice_id!=exact.item.slice_id]
+    if allow_plan and os.environ.get("TRUSTSEARCH_PYTHON_CURRENT_CATALOG","0")=="1":
+        import python_current_catalog
+        cls=python_current_catalog.exact_class_slice(doc,query,ranked,_has_injection)
+        if cls:
+            return ranked,[cls]+[e for e in selected if e.item.slice_id!=cls.item.slice_id]
     if allow_plan and os.environ.get("TRUSTSEARCH_LITERAL_EVIDENCE","0")=="1":
         import literal_evidence
         literal_table=literal_evidence.exact_operator_rows(doc,query,_resolve_row_slice,_has_injection,MAX_FOCUSED_TABLE_TOKENS)
