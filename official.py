@@ -36,7 +36,9 @@ PEPS_API_URL = "https://peps.python.org/api/peps.json"
 PYTHON_RELEASE_CYCLE_URL = "https://peps.python.org/api/release-cycle.json"
 PYTHON_DOWNLOADS_API_URL = "https://www.python.org/api/v2/downloads/release/?is_published=true&pre_release=false"
 PYTHON_VERSIONS_URL = "https://devguide.python.org/versions/"
-GITHUB_RELEASES_TMPL = "https://api.github.com/repos/{owner}/{repo}/releases?per_page=10"
+NODEJS_INDEX_URL = "https://nodejs.org/dist/index.json"
+NODEJS_RELEASE_TMPL = "https://nodejs.org/en/blog/release/{version}"
+GITHUB_RELEASES_TMPL = "https://api.github.com/repos/{owner}/{repo}/releases?per_page=100"
 
 # Intent matchers (strict explicit intent only).
 _SEC_FORM_RE = re.compile(r"\b(?:form\s+)?(10-[kq](?:/a)?|8-k|20-f|40-f|def\s*14a|s-1)\b", re.I)
@@ -55,6 +57,19 @@ _GH_URL_RE = re.compile(r"\bgithub\.com/([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+)", re
 _GH_SLASH_RE = re.compile(r"(?<![/\w.-])([A-Za-z0-9][A-Za-z0-9_.-]{1,38})/([A-Za-z0-9][A-Za-z0-9_.-]{1,99})(?![/\w.-])")
 _GH_RELEASE_CUE_RE = re.compile(r"\b(?:releases?|latest|changelog|tag|version|v\d+(?:\.\d+)*)\b", re.I)
 _GH_PRERELEASE_CUE_RE = re.compile(r"\b(?:pre-?release|alpha|beta|rc\d*)\b", re.I)
+_TWO_SERIES_RE = re.compile(
+    r"\b(?:two|2)\s+(?:most\s+recent|latest|newest)\b.{0,40}\b(?:releases?|versions?|series|minor|feature|lts)\b"
+    r"|\b(?:latest|newest|most\s+recent)\s+(?:two|2)\b.{0,40}\b(?:releases?|versions?|series|minor|feature|lts)\b",
+    re.I,
+)
+_AS_OF_DATE_RE = re.compile(
+    r"\bas of\s+(\d{4}-\d\d-\d\d|[A-Za-z]{3,9} \d{1,2},? \d{4}|\d{1,2} [A-Za-z]{3,9} \d{4})\b",
+    re.I,
+)
+_LTS_CUE_RE = re.compile(r"\blts\b|long[\s-]?term\s+support", re.I)
+_NODE_RE = re.compile(r"\bnode(?:\.js|js)?\b|nodejs\.org", re.I)
+_SEMVER_RE = re.compile(r"^v?(\d+)\.(\d+)\.(\d+)$", re.I)
+_PRERELEASE_TAG_RE = re.compile(r"(?:[-._]?(?:alpha|beta|rc|pre|dev|nightly)|[ab]\d+)", re.I)
 _YEAR_RE = re.compile(r"\b(?:fy\s*)?((?:19|20)\d\d)\b", re.I)
 _QUARTER_RE = re.compile(r"\bq([1-4])\b", re.I)
 
@@ -443,6 +458,111 @@ async def resolve_rfc(
     return out
 
 
+def _historical_two_series_cutoff(query: str, as_date_fn) -> tuple[date, bool] | None:
+    """Return (cutoff_date, lts_only) strictly for comparative two-series as-of queries."""
+    if not _TWO_SERIES_RE.search(query):
+        return None
+    m = _AS_OF_DATE_RE.search(query)
+    if not m:
+        return None
+    cutoff = as_date_fn(m.group(1))
+    if not cutoff or cutoff > date.today():
+        return None
+    return cutoff, bool(_LTS_CUE_RE.search(query))
+
+
+def select_two_latest_series(
+    entries: list[dict[str, Any]],
+    *,
+    cutoff: date,
+    today: date | None = None,
+    lts_only: bool = False,
+) -> list[dict[str, Any]]:
+    """Select the two newest eligible distinct release series as of cutoff.
+
+    Each entry requires: series (tuple[int, ...]), version (str), date (date | None),
+    url (str), title (str), is_initial (bool), is_prerelease (bool), is_lts (bool).
+    Excludes previews, maintenance/patch updates, missing dates, and future dates.
+    """
+    cap = today or date.today()
+    effective_cutoff = min(cutoff, cap)
+    by_series: dict[tuple[int, ...], dict[str, Any]] = {}
+    for e in entries:
+        if e.get("is_prerelease") or _PRERELEASE_TAG_RE.search(str(e.get("version") or "")):
+            continue
+        stamp = e.get("date")
+        if not isinstance(stamp, date) or stamp > effective_cutoff:
+            continue
+        if lts_only:
+            if not e.get("is_lts"):
+                continue
+        elif not e.get("is_initial"):
+            continue
+        series = e.get("series")
+        if not isinstance(series, tuple) or not series:
+            continue
+        prev = by_series.get(series)
+        # Keep the earliest verified eligible release per series (initial stable / initial LTS).
+        if prev is None or (stamp, str(e.get("version") or "")) < (prev["date"], str(prev.get("version") or "")):
+            by_series[series] = e
+    ordered = sorted(by_series.values(), key=lambda x: (x["date"], x["series"]), reverse=True)
+    return ordered[:2]
+
+
+async def resolve_nodejs(
+    session: aiohttp.ClientSession,
+    query: str,
+    *,
+    deadline: float,
+    user_agent: str,
+    as_date_fn,
+    candidate_cls,
+) -> list[Any]:
+    hist = _historical_two_series_cutoff(query, as_date_fn)
+    if not hist or not _NODE_RE.search(query):
+        return []
+    cutoff, lts_only = hist
+    data = await _fetch_json(
+        session, NODEJS_INDEX_URL, adapter="nodejs", deadline=deadline,
+        user_agent=user_agent, cache_key="node_index",
+    )
+    if not isinstance(data, list):
+        return []
+    parsed: list[dict[str, Any]] = []
+    for item in data:
+        if not isinstance(item, dict):
+            continue
+        raw_ver = str(item.get("version") or "").strip()
+        m = _SEMVER_RE.fullmatch(raw_ver)
+        if not m:
+            continue
+        major, minor, patch = int(m.group(1)), int(m.group(2)), int(m.group(3))
+        stamp = as_date_fn(str(item.get("date") or "")[:10])
+        is_lts = bool(item.get("lts"))
+        ver_norm = f"v{major}.{minor}.{patch}"
+        lts_name = str(item.get("lts")) if isinstance(item.get("lts"), str) and item.get("lts") else ""
+        label = f"Node.js {ver_norm}" + (f" (LTS: {lts_name})" if lts_name else "")
+        parsed.append({
+            "series": (major,),
+            "version": ver_norm,
+            "date": stamp,
+            "url": NODEJS_RELEASE_TMPL.format(version=ver_norm),
+            "title": label[:150],
+            "is_initial": (minor == 0 and patch == 0),
+            "is_prerelease": "-" in raw_ver,
+            "is_lts": is_lts,
+        })
+    chosen = select_two_latest_series(parsed, cutoff=cutoff, lts_only=lts_only)
+    out = []
+    for item in chosen:
+        summary = (
+            f"Official Node.js release {item['version']} "
+            f"(released {item['date'].isoformat()}, as of {cutoff.isoformat()})."
+        )
+        out.append(candidate_cls(item["url"], item["title"], summary, item["date"]))
+    return out
+
+
 async def resolve_python(
     session: aiohttp.ClientSession,
     query: str,
@@ -457,7 +577,14 @@ async def resolve_python(
         n = int(raw)
         if n > 0 and n not in pep_nums:
             pep_nums.append(n)
-    is_py_version = bool(_PYTHON_RE.search(query) and (_PYTHON_VERSION_RE.search(query) or _PYTHON_LIFECYCLE_RE.search(query)))
+    is_py_version = bool(
+        _PYTHON_RE.search(query)
+        and (
+            _PYTHON_VERSION_RE.search(query)
+            or _PYTHON_LIFECYCLE_RE.search(query)
+            or _historical_two_series_cutoff(query, as_date_fn) is not None
+        )
+    )
     if not pep_nums and not is_py_version:
         return []
 
@@ -518,6 +645,47 @@ async def resolve_python(
                                     r_date,
                                 ))
                             break
+
+        hist_py = _historical_two_series_cutoff(query, as_date_fn)
+        if hist_py and not patch_versions and not pep_nums:
+            cutoff_py, lts_py = hist_py
+            releases = await _fetch_json(
+                session, PYTHON_DOWNLOADS_API_URL, adapter="python", deadline=deadline,
+                user_agent=user_agent, cache_key="py_releases",
+            )
+            if isinstance(releases, list) and not lts_py:
+                parsed_py: list[dict[str, Any]] = []
+                for rel in releases:
+                    if not isinstance(rel, dict) or not rel.get("is_published") or rel.get("pre_release"):
+                        continue
+                    name = str(rel.get("name") or "").strip()
+                    mv = re.fullmatch(r"Python\s+(\d+)\.(\d+)\.(\d+)", name, re.I)
+                    if not mv:
+                        continue
+                    major, minor, patch = int(mv.group(1)), int(mv.group(2)), int(mv.group(3))
+                    slug = str(rel.get("slug") or "")
+                    if not re.fullmatch(r"python-\d+[a-z0-9-]*", slug):
+                        continue
+                    stamp = as_date_fn(str(rel.get("release_date") or "")[:10])
+                    parsed_py.append({
+                        "series": (major, minor),
+                        "version": f"{major}.{minor}.{patch}",
+                        "date": stamp,
+                        "url": f"https://www.python.org/downloads/release/{slug}/",
+                        "title": name[:150],
+                        "is_initial": (patch == 0),
+                        "is_prerelease": bool(rel.get("pre_release")),
+                        "is_lts": False,
+                    })
+                for item in select_two_latest_series(parsed_py, cutoff=cutoff_py, lts_only=False):
+                    out.append(candidate_cls(
+                        item["url"],
+                        item["title"],
+                        f"Official initial stable release {item['version']} (released {item['date'].isoformat()}, as of {cutoff_py.isoformat()}).",
+                        item["date"],
+                    ))
+                if out:
+                    return out
 
         if isinstance(cycles, dict) and (_PYTHON_LIFECYCLE_RE.search(query) or minor_versions):
             matched_notes = []
@@ -621,6 +789,42 @@ async def resolve_github_releases(
         eligible.append(rel)
     if not eligible:
         return []
+
+    hist = _historical_two_series_cutoff(query, as_date_fn)
+    if hist and not allow_pre and not want_tag:
+        cutoff, lts_only = hist
+        if not lts_only:
+            parsed_gh: list[dict[str, Any]] = []
+            for rel in eligible:
+                tag = str(rel.get("tag_name") or "").strip()
+                ms = _SEMVER_RE.fullmatch(tag)
+                if not ms:
+                    continue
+                major, minor, patch = int(ms.group(1)), int(ms.group(2)), int(ms.group(3))
+                stamp = as_date_fn(str(rel.get("published_at") or "")[:10])
+                ver = f"{major}.{minor}.{patch}"
+                rel_name = str(rel.get("name") or tag).strip()
+                parsed_gh.append({
+                    "series": (major, minor),
+                    "version": ver,
+                    "date": stamp,
+                    "url": str(rel["html_url"]),
+                    "title": f"{owner}/{repo} {rel_name}"[:150],
+                    "is_initial": (patch == 0),
+                    "is_prerelease": bool(rel.get("prerelease")),
+                    "is_lts": False,
+                })
+            chosen_two = select_two_latest_series(parsed_gh, cutoff=cutoff, lts_only=False)
+            if chosen_two:
+                return [
+                    candidate_cls(
+                        it["url"],
+                        it["title"],
+                        f"Official GitHub initial stable release {it['version']} for {owner}/{repo} (published {it['date'].isoformat()}, as of {cutoff.isoformat()}).",
+                        it["date"],
+                    )
+                    for it in chosen_two
+                ]
 
     chosen = eligible[0]
     if want_tag:
@@ -730,8 +934,20 @@ async def resolve(
             session, query, deadline=deadline, user_agent=user_agent,
             as_date_fn=as_date_fn, candidate_cls=candidate_cls,
         )))
-    if _PEP_RE.search(query) or (_PYTHON_RE.search(query) and (_PYTHON_VERSION_RE.search(query) or _PYTHON_LIFECYCLE_RE.search(query))):
+    if _PEP_RE.search(query) or (
+        _PYTHON_RE.search(query)
+        and (
+            _PYTHON_VERSION_RE.search(query)
+            or _PYTHON_LIFECYCLE_RE.search(query)
+            or _historical_two_series_cutoff(query, as_date_fn) is not None
+        )
+    ):
         tasks.append(("python", resolve_python_with_inventory(
+            session, query, deadline=deadline, user_agent=user_agent,
+            as_date_fn=as_date_fn, candidate_cls=candidate_cls,
+        )))
+    if _NODE_RE.search(query) and _historical_two_series_cutoff(query, as_date_fn) is not None:
+        tasks.append(("nodejs", resolve_nodejs(
             session, query, deadline=deadline, user_agent=user_agent,
             as_date_fn=as_date_fn, candidate_cls=candidate_cls,
         )))

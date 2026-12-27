@@ -1883,7 +1883,9 @@ def rank(candidate: Candidate, page: Page | None, topic: Topic, role: set[str],
             best, best_score, best_terms = passage, score, local
 
     coverage = len(terms & (context | best_terms)) / len(terms)
-    if coverage < 0.25:
+    verified_hist = bool(page and page.resolved_release and _requested_release(query, page))
+    min_cov = 0.10 if verified_hist else 0.25
+    if coverage < min_cov:
         return None
     support = len(terms & best_terms) / len(terms)
     # Keep a decisive holding/rule sentence when the document's own title/URL already
@@ -1893,10 +1895,10 @@ def rank(candidate: Candidate, page: Page | None, topic: Topic, role: set[str],
         and len(terms & context) / len(terms) >= 0.4
         and len((terms - context) & best_terms) >= 2
     )
-    if support < 0.3 and not (role & best_terms or terms <= context | best_terms or title_grounded_evidence):
+    if support < 0.3 and not (role & best_terms or terms <= context | best_terms or title_grounded_evidence or verified_hist):
         best = None
         support = 0
-    if not best and len(terms & context) / len(terms) < 0.25:
+    if not best and len(terms & context) / len(terms) < min_cov:
         return None
 
     replaced = bool(REPLACED.search(title)) or bool(page and page.replaced)
@@ -1977,9 +1979,12 @@ _AS_OF = re.compile(r"\bas of\s+(\d{4}-\d\d-\d\d|[a-z]+ \d{1,2},? \d{4}|\d{1,2} 
 def _mark_release(lead: Candidate, page: Page) -> None:
     """Called only for fetched official resolver results, never search listings."""
     url = URL(lead.url)
+    is_release_path = bool(re.search(r"/releases?/", url.path, re.I)) or (
+        (url.host or "").lower() == "nodejs.org" and "/blog/release/" in url.path.lower()
+    )
     if (not lead.published or not page.final_url or url.scheme != "https"
             or source_key(URL(page.final_url)) != source_key(url)
-            or not re.search(r"/releases?/", url.path, re.I)
+            or not is_release_path
             or _PREVIEW.search(page.title) or _has_injection(page.title) or INSTRUCTION.search(page.title)):
         return
     numbers = _RELEASE_NUMBER.findall(page.title)
@@ -2212,6 +2217,11 @@ def _official_covers_request(
             for _, page in verified_pairs
             for p in page.passages
         ):
+            return False
+
+    if official._TWO_SERIES_RE.search(query) and official._AS_OF_DATE_RE.search(query):
+        resolved = {p.resolved_release[0] for _, p in verified_pairs if p.resolved_release}
+        if len(resolved) < 2:
             return False
 
     # An older release can mention its successor in its warning. Such a
