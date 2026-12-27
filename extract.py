@@ -4838,6 +4838,14 @@ def select_source_evidence(doc, query, *, allow_plan=True, role_facet=None):
     """
     ranked = _evidence(doc.slices + _focused_table_slices(doc, query), query)
     selected = _select_evidence(_prefer_focused(ranked, doc), query)
+    if allow_plan and os.environ.get("TRUSTSEARCH_LITERAL_PARAGRAPH","0")=="1":
+        import literal_paragraph
+        planned=literal_paragraph.choose(doc,query,ranked,selected,_terms,_split_sentences_quote_aware,_has_injection)
+        if planned:
+            e,pid,(title,content,inherited)=planned
+            item=SliceData(pid,"section",title,content,estimate_tokens(content),warnings=inherited)
+            first=_Evidence(item,set(_terms(content)),set(),"",score=e.score)
+            return ranked,[first]+[x for x in selected if x.item.slice_id!=e.item.slice_id]
     if allow_plan and os.environ.get("TRUSTSEARCH_IANA_REGISTRY","0")=="1":
         import registry_catalog
         row=registry_catalog.select_rows(doc,query,_resolve_row_slice,_has_injection,MAX_FOCUSED_TABLE_TOKENS)

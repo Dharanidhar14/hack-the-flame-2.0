@@ -249,6 +249,11 @@ def _explicit_plan(doc,slices,query,tokenize,splitter,common):
             f=_facet_window(i,s,clause,terms,global_terms,tokenize,splitter)
             if f and f.rank>=1.2 and len(f.hits)>=1:found.append(f)
         if not found:return None
+        if os.environ.get("TRUSTSEARCH_CLAUSE_COVERAGE","0")=="1":
+            # An exact body match to every substantive clause term outranks
+            # a heading-heavy fragment missing one of those terms.
+            complete=[f for f in found if terms<=f.hits]
+            if complete:found=complete
         best=max(found,key=lambda x:(x.rank,len(x.hits),-len(x.text),-x.index))
         if any(best.index==x.index for x in picks):return None  # a single existing slice should answer it
         picks.append(best)
