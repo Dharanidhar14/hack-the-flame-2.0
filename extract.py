@@ -4827,7 +4827,7 @@ def extract_document_from_json(raw, url):
                                estimate_tokens,make_warning,dedupe_warnings,_has_injection)
 
 
-def select_source_evidence(doc, query, *, allow_plan=True):
+def select_source_evidence(doc, query, *, allow_plan=True, role_facet=None):
     """Single selection path for source verification and public /inspect.
 
     The proof text is selected from the sanitized source model, not a search
@@ -4922,7 +4922,7 @@ def select_source_evidence(doc, query, *, allow_plan=True):
             return ranked,[literal_section]+[e for e in selected if e.item.slice_id!=literal_section.item.slice_id]
     if allow_plan and os.environ.get("TRUSTSEARCH_ROLE_FACETS","0")=="1":
         import facet_evidence
-        facet=facet_evidence.select(doc,query,ranked,_has_injection,selected[0] if selected else None)
+        facet=facet_evidence.select(doc,query,ranked,_has_injection,selected[0] if selected else None,requested_facet=role_facet)
         if facet:
             return ranked,[facet]+[e for e in selected if e.item.slice_id!=facet.item.slice_id]
     if allow_plan and os.environ.get("TRUSTSEARCH_SHARED_PIPELINE", "0") == "1":
@@ -4987,7 +4987,11 @@ def _inspect_impl(request: dict, *, allow_private: bool = False, enable_browser:
         return make_error("internal", "Page inspection failed.")
 
     evidence_query = _citation_evidence_query(url, query)
-    ranked, selected = select_source_evidence(doc, evidence_query, allow_plan=account is None and "account" not in request and not allow_private)
+    role_facet=None
+    if account is None and "account" not in request and not allow_private and os.environ.get("TRUSTSEARCH_PUBLIC_ROLE_CONTEXT","0")=="1":
+        import role_context
+        role_facet=role_context.lookup(request)
+    ranked, selected = select_source_evidence(doc, evidence_query, allow_plan=account is None and "account" not in request and not allow_private,role_facet=role_facet)
     if doc.xbrl_alternate:
         import sec_facts
         fact_table=sec_facts.select_rows(doc, query)

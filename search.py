@@ -1118,9 +1118,9 @@ _HINT_EVIDENCE_TERMS = {
     }),
 }
 ROLE_TERMS = {
-    "finance financial accounting procurement": ("pricing billing", "pricing billing price prices cost costs fee fees rate charge budget tier plan"),
-    "engineering engineer developer technical": ("API limits", "limits limit quota quotas rate timeout memory cpu concurrency throughput max maximum payload performance runtime api sdk implementation"),
-    "security compliance auditor": ("security isolation", "isolation isolate sandbox security encryption vulnerability vulnerabilities patch audit privacy risk tenant boundary permission rbac compliance"),
+    "finance financial accounting accountant procurement cfo budget billing controller treasury economist": ("pricing billing", "pricing billing price prices cost costs fee fees rate charge budget tier plan"),
+    "engineering engineer developer development technical programmer devops sre architect cto software platform": ("API limits", "limits limit quota quotas rate timeout memory cpu concurrency throughput max maximum payload performance runtime api sdk implementation"),
+    "security compliance auditor ciso infosec cybersecurity risk threat": ("security isolation", "isolation isolate sandbox security encryption vulnerability vulnerabilities patch audit privacy risk tenant boundary permission rbac compliance"),
     "sales marketing": ("", "customer conversion revenue leads adoption"),
     "legal lawyer counsel": ("", "law statute court regulation opinion ruling"),
 }

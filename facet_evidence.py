@@ -60,8 +60,18 @@ def strength(facet, text, heading="", table=False):
     return 0
 
 
-def select(doc,query,ranked,has_injection,first=None):
+def select(doc,query,ranked,has_injection,first=None,requested_facet=None):
     facet=source_facet(doc.url,doc.page_title,query)
+    if requested_facet in _LABELS:
+        # Only broad product intent, never override a specific fact question.
+        p=urlsplit(doc.url)
+        subject=words(query)-_GENERIC
+        identity=words(doc.page_title+" "+unquote(p.path)+" "+(p.hostname or ""))
+        if (not p.query and not p.username and not p.password
+                and 2<=len(subject)<=6 and not subject&_EXPLICIT
+                and not re.search(r"(?<!\w)\d+(?:\.\d+)?(?!\w)",query)
+                and subject<=identity):
+            facet=requested_facet
     if not facet or doc.is_login_wall or doc.is_outdated or doc.xbrl_alternate:
         return None
     # No extra documents, generated claims, cache state, or raw role strings.

@@ -84,7 +84,13 @@ def reply(data: dict, limit_kib: int) -> JSONResponse:
 async def find_sources(request: FindRequest):
     try:
         async with asyncio.timeout(CALL_TIMEOUT):
-            return reply(await find(request.model_dump(exclude_unset=True)), 64)
+            payload=request.model_dump(exclude_unset=True)
+            result=await find(payload)
+            import os
+            if os.environ.get("TRUSTSEARCH_PUBLIC_ROLE_CONTEXT","0")=="1":
+                import role_context
+                role_context.remember(payload,result)
+            return reply(result,64)
     except SearchError as exc:
         return error(exc.code, str(exc))
     except TimeoutError:
