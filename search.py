@@ -1413,6 +1413,7 @@ RRF_WEIGHTS = {
     "official": 2.0,
     "tavily": 1.3,
     "ddgs": 1.0,
+    "exa": 1.2,
     "decomposition": 0.85,
 }
 
@@ -1553,6 +1554,35 @@ async def discover_public(
     # 1. Optional Tavily primary discovery (explicit opt-in + API key + credit guard + public-only).
     tavily_leads: list[Candidate] = []
     safe_hint = _safe_public_hint(hint)
+    # Independently indexed public candidates run concurrently, not after a
+    # slow paid provider. Account/supplied-site/private queries never go here.
+    exa_task = None
+    if (session is not None and allow_tavily
+            and os.environ.get("TRUSTSEARCH_EXA_PUBLIC","0")=="1"
+            and not tavily.query_looks_private(query)):
+        import exa_public
+        public_query = f"{query} {safe_hint}" if safe_hint and not words(safe_hint) <= words(query) and len(query)+len(safe_hint)+1<=380 else query
+        exa_task=asyncio.create_task(exa_public.search(session,public_query,disc_deadline,_search_user_agent()))
+
+    async def collect_exa():
+        nonlocal exa_task, saw_empty
+        if exa_task is None:return
+        task,exa_task=exa_task,None
+        rows,reason=await task
+        if reason=="cooldown":
+            report.cooldown_skips+=1
+            return
+        if reason=="privacy_skip":return
+        report.attempted+=1
+        if reason in {"ok","empty"}:
+            report.succeeded+=1
+            leads=candidates(rows,"")
+            if leads:weighted_pools.append((RRF_WEIGHTS["exa"],leads))
+            else:report.clean_empty+=1;saw_empty=True
+        else:
+            report.failed+=1
+            errors.append(reason if reason in {"blocked","rate_limited","timeout"} else "overloaded")
+
     if session is not None and allow_tavily and tavily.is_enabled():
         tav_deadline = min(disc_deadline, time.monotonic() + 4.5)
         hinted_candidate = f"{query.strip()} {safe_hint}" if safe_hint else ""
@@ -1615,6 +1645,7 @@ async def discover_public(
 
     # Return early only when Tavily covers the query's terms, role, and clauses without stalling on DDGS.
     if tavily_leads and not _is_weak_discovery(query, tavily_leads, hint=safe_hint):
+        await collect_exa()
         rrf_used = len(weighted_pools) > 1
         fused = rrf_fuse(weighted_pools) if rrf_used else _merge_candidates([tavily_leads])
         _record_diag(
@@ -1646,7 +1677,8 @@ async def discover_public(
             weighted_pools.append((RRF_WEIGHTS["ddgs"], p))
         errors.extend(ddgs_errors)
         saw_empty = saw_empty or ddgs_empty
-        leads_so_far = rrf_fuse(weighted_pools) if len(weighted_pools) > 1 else _merge_candidates(pools)
+        await collect_exa()
+        leads_so_far = rrf_fuse(weighted_pools) if len(weighted_pools) > 1 else _merge_candidates([p for _,p in weighted_pools])
 
         # At most one compact complementary/relaxed fallback when initial discovery is weak/incomplete.
         remaining = disc_deadline - time.monotonic()
@@ -1677,6 +1709,7 @@ async def discover_public(
                 errors.extend(fb_errors)
                 saw_empty = saw_empty or fb_empty
 
+    await collect_exa()
     rrf_used = len(weighted_pools) > 1
     leads = rrf_fuse(weighted_pools) if rrf_used else _merge_candidates([p for _, p in weighted_pools])
     partial = bool(errors or report.failed or report.cooldown_skips)
