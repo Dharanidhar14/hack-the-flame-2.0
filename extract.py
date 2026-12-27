@@ -310,6 +310,25 @@ class ExtractError(Exception):
         self.message = message
 
 
+_MAX_ANCHOR_LEN = 256
+_MAX_ANCHOR_DOTS = 16
+_VALID_ANCHOR = re.compile(
+    r"^[A-Za-z0-9_][A-Za-z0-9_-]*(?:\.[A-Za-z0-9_][A-Za-z0-9_-]*)*$",
+    re.ASCII,
+)
+
+
+def _safe_anchor(raw: str, *, in_user: bool = False) -> str:
+    """Return a bounded, sanitized qualified anchor identifier, or empty string."""
+    if not raw or in_user or not isinstance(raw, str):
+        return ""
+    if len(raw) > _MAX_ANCHOR_LEN or raw.count(".") > _MAX_ANCHOR_DOTS:
+        return ""
+    if not _VALID_ANCHOR.fullmatch(raw) or _has_injection(raw):
+        return ""
+    return raw
+
+
 @dataclass
 class SliceData:
     slice_id: str
@@ -322,6 +341,7 @@ class SliceData:
     order: int = 0
     batch: int = 0
     batch_group: str = ""
+    anchor: str = ""
 
 
 @dataclass
@@ -2740,6 +2760,7 @@ def extract_document_from_html(
                 used_ids,
                 part_suffix=part_suffix,
             )
+            safe_anchor = _safe_anchor(pending_anchor_id, in_user=pending_user_content) if idx == 1 else ""
             slices.append(
                 SliceData(
                     slice_id=sid,
@@ -2750,6 +2771,7 @@ def extract_document_from_html(
                     warnings=dedupe_warnings(sec_warnings),
                     search_blob=f"{chunk_title} {' '.join(chunk)}".lower(),
                     order=len(slices),
+                    anchor=safe_anchor,
                 )
             )
 
@@ -2835,6 +2857,7 @@ def extract_document_from_html(
                 pending_lines.append(txt)
             return
 
+        inherited_anchor = pending_anchor_id
         _flush_section(include_unit_hint=False)
         caption_tag = table.find("caption")
         caption = clean_text(caption_tag.get_text(" ", strip=True)) if caption_tag else ""
@@ -2945,6 +2968,7 @@ def extract_document_from_html(
                     warnings=dedupe_warnings(t_warnings),
                     search_blob=f"{stitle} {md}".lower(),
                     order=len(slices),
+                    anchor=_safe_anchor(anchor or inherited_anchor, in_user=in_user),
                 )
             )
         if base_table_id and safe_entries:
@@ -3248,10 +3272,23 @@ def extract_document_from_html(
                             doc_warnings.append(make_warning("injection", "Quarantined directive text in definition label."))
                         else:
                             cur_dt = raw_dt
-                        cur_anchor = str(sub.get("id") or "")
-                        if _has_injection(cur_anchor):
-                            cur_anchor = ""
+                        cur_anchor = _safe_anchor(str(sub.get("id") or ""), in_user=in_user)
                     else:
+                        has_nested_structure = structured and (
+                            any(dt.get("id") for dt in sub.find_all("dt"))
+                            or sub.find("table") is not None
+                        )
+                        if has_nested_structure:
+                            saved_stack = list(heading_stack)
+                            if cur_dt and not cur_dt.startswith("[quarantined"):
+                                label, _ = _sanitize_title(cur_dt)
+                                heading_stack.append((7, label))
+                                pending_anchor_id = cur_anchor
+                                pending_lines.append(cur_dt)
+                            _walk(sub)
+                            _flush_section(include_unit_hint=True)
+                            heading_stack[:] = saved_stack
+                            continue
                         txt, qc, qtc = sanitize_block(
                             sub.get_text(" ", strip=True),
                             in_user_content=in_user,
@@ -3806,6 +3843,7 @@ def _evidence(slices: list[SliceData], query: str) -> list[_Evidence]:
     frequency = Counter()
     code_symbols = _specific_query_symbols(query)
     symbol_hits = {}
+    symbol_anchor_hits = set()
     symbol_cooccurrence = set()
     symbol_frequency = Counter()
     non_year = {t for t in terms if not _YEAR.fullmatch(t)}
@@ -3856,6 +3894,14 @@ def _evidence(slices: list[SliceData], query: str) -> list[_Evidence]:
             body = "\n".join(line for line in sl.content.splitlines()
                              if not line.startswith(("##", "[quarantined", "[Provenance:")))
             found = {i for i, pattern in enumerate(code_symbols) if pattern.search(body)}
+            safe_sl_anchor = _safe_anchor(sl.anchor)
+            if safe_sl_anchor:
+                parts = safe_sl_anchor.split(".")
+                anchor_forms = "\n".join(".".join(parts[k:]) for k in range(len(parts)))
+                a_found = {i for i, pattern in enumerate(code_symbols) if pattern.search(anchor_forms)}
+                if a_found:
+                    found |= a_found
+                    symbol_anchor_hits.add(id(sl))
             symbol_hits[id(sl)] = found
             if len(found) > 1 and any(sum(bool(code_symbols[i].search(line)) for i in found) >= 2
                                       for line in body.splitlines()):
@@ -3882,7 +3928,7 @@ def _evidence(slices: list[SliceData], query: str) -> list[_Evidence]:
         if code_symbols and symbol_hits.get(id(sl)):
             # Bound rare exact-symbol bonus so incidental prose and one repeated
             # symbol cannot drown out independent requested facts.
-            score += min(7.5, 1.5 * (id(sl) in symbol_cooccurrence) + sum(4.0 * math.log1p((n - symbol_frequency[i] + 0.5) /
+            score += min(7.5, 1.5 * (id(sl) in symbol_cooccurrence) + 2.5 * (id(sl) in symbol_anchor_hits) + sum(4.0 * math.log1p((n - symbol_frequency[i] + 0.5) /
                                                   (symbol_frequency[i] + 0.5)) /
                                   math.log1p(n + 1) for i in symbol_hits[id(sl)]))
         if sl.kind == "table":
