@@ -99,3 +99,22 @@ async def lookup(session, names, deadline, agent):
         pass
     return {}
 
+
+
+def generic_definition_pair(query,names):
+    if len(names)!=2:return False
+    residual=query
+    for name in names:
+        residual=re.sub(r'(?<![\w.])'+re.escape(name)+r'(?![\w]|\.\w)',' ',residual)
+    if re.search(r'\d|[=<>]',residual):return False
+    remaining=set(re.findall(r'[a-z]+',residual.casefold()))
+    generic={'compare','comparison','and','versus','vs','between','difference','differences','what','does','do','each','the','both','function','functions','method','methods','plot','plots','create','creates','remove','removes','describe','explain','purpose','use','used','for','of','is','are','in','a','an','to','how','they','differ'}
+    return bool(remaining and remaining<=generic and remaining&{'compare','comparison','difference','differences','versus','vs','what','describe','explain'})
+
+
+def generated_definition_pair(query,names):
+    # Known public SciPy documentation URL format. These are candidate
+    # addresses only: actual exact signature and definition must be fetched.
+    if not generic_definition_pair(query,names) or not all(n.startswith("scipy.") for n in names):
+        return {}
+    return {"https://docs.scipy.org/doc/scipy/reference/generated/"+name+".html":name for name in names}

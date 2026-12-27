@@ -366,6 +366,7 @@ class Page:
     published_month: date | None = None
     resolved_release: tuple[str, date] | None = None
     proof_html: str = field(default="", repr=False)
+    catalog_definition: str = ""
     xbrl_alternate: bool = False
     xbrl_doc: object | None = field(default=None, repr=False)
     release_proof: object | None = field(default=None, repr=False)
@@ -769,10 +770,20 @@ def read_page(html: str, catalog_symbol: str = "") -> Page:
         if definition and definition.name == "dd":
             text = clean(definition.get_text(" ", strip=True))[:1200]
             label = signature.get_text("", strip=True)
-            if (catalog_symbol in label and len(words(text)) >= 4
+            exact_label=catalog_symbol in label
+            if os.environ.get("TRUSTSEARCH_CATALOG_DEFINITION_PAIR","0")=="1" and not exact_label:
+                # Sphinx may show Class.method while heading and dt id
+                # prove the full module-qualified identifier.
+                short='.'.join(catalog_symbol.split('.')[-2:])
+                exact_label=(title.rstrip('# ').strip()==catalog_symbol
+                             and bool(re.match(re.escape(short)+r'\s*\(',label)))
+            if (exact_label and len(words(text)) >= 4
                     and not INSTRUCTION.search(label + " " + text)
                     and not _has_injection(label + " " + text)):
                 page.catalog_symbol = catalog_symbol
+                intro=definition.find('p')
+                if intro:
+                    page.catalog_definition=clean(intro.get_text(' ',strip=True))[:800]
                 # Only the actual signature's own visible definition can support
                 # a clause-specific rescue. Do not use unrelated page sections.
                 page.catalog_passages = [Passage(p.text[:2000], catalog_symbol, p.columns)
@@ -2494,6 +2505,31 @@ def _catalog_local_results(query, role, max_age, catalog, leads, pages):
     return all_hits if len(all_hits)==2 else []
 
 
+
+def _catalog_definition_results(query, role, max_age, catalog, leads, pages):
+    # Only a generic, explicitly named two-object definition comparison.
+    if os.environ.get("TRUSTSEARCH_CATALOG_DEFINITION_PAIR","0")!="1" or role or max_age or len(catalog)!=2:
+        return []
+    if not api_catalog.generic_definition_pair(query,tuple(catalog.values())):return []
+    results=[]
+    for lead,page in zip(leads,pages):
+        name=catalog.get(lead.url)
+        if (not name or not page or page.catalog_symbol!=name or not page.catalog_passages
+                or page.truncated or page.replaced or page.superseded or page.final_url!=lead.url):
+            return []
+        passage=page.catalog_passages[0]
+        text=page.catalog_definition.strip() or passage.text.strip()
+        if len(words(text))<2 or len(text.split())<3 or text.endswith('?') or len(text)>500 or _has_injection(text) or INSTRUCTION.search(text):
+            return []
+        if page.published and page.published>datetime.now(timezone.utc).date():
+            return []
+        url=web_url(lead.url)
+        title=page.title or lead.title
+        if _has_injection(title) or INSTRUCTION.search(title):return []
+        results.append({'url':lead.url,'title':title,'date':page.published.isoformat() if page.published else None,
+                        'trust':source_trust(url,title,True),'why':name+' - '+text})
+    return results if len(results)==2 else []
+
 async def find(request: dict) -> dict:
     deadline = time.monotonic() + FIND_TOTAL_BUDGET_SECONDS
     query = request["query"].strip()
@@ -2536,6 +2572,8 @@ async def find(request: dict) -> dict:
             off_deadline = min(deadline - 5.0, time.monotonic() + 4.5)
             names = () if "account" in request or "source" in request else api_catalog.symbols(query)
             catalog = await api_catalog.lookup(session, names, off_deadline, _search_user_agent())
+            if not catalog and os.environ.get("TRUSTSEARCH_CATALOG_DEFINITION_PAIR","0")=="1":
+                catalog=api_catalog.generated_definition_pair(query,names)
             if catalog:
                 off_leads = [Candidate(u, n) for u, n in catalog.items()]
                 off_used = ["sphinx"]
@@ -2583,6 +2621,11 @@ async def find(request: dict) -> dict:
                         continue
                     verified_pairs.append((lead, page))
                 if catalog:
+                    definitions=_catalog_definition_results(query,role,max_age,catalog,off_leads,off_pages)
+                    if definitions:
+                        diagnostics.search_outcome(reason="ok", official_hits=2, official_sources=1)
+                        diagnostics.retrieval(len(off_leads),len(off_leads),sum(p is not None for p in off_pages))
+                        return {"results":definitions}
                     cat_hits = {hit["url"]: hit for hit in eligible["results"]}
                     verified_leads = [lead for lead, page in zip(off_leads, off_pages)
                                       if _catalog_verified(catalog[lead.url], page, cat_hits.get(lead.url))]

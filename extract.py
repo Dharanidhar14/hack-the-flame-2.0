@@ -4811,6 +4811,16 @@ def select_source_evidence(doc, query, *, allow_plan=True):
                 root=api_catalog.ROOTS[name.split('.')[0]][1]
                 if (parsed.scheme=='https' and parsed.netloc==urlsplit(root).netloc
                         and parsed.path.rsplit('/',1)[-1]==name+'.html'):
+                    if (os.environ.get("TRUSTSEARCH_CATALOG_DEFINITION_PAIR","0")=="1"
+                            and api_catalog.generic_definition_pair(query,names)):
+                        # Exact source-aligned signature, not a title-only nav slice.
+                        by_id={e.item.slice_id:e for e in ranked}
+                        for item in doc.slices:
+                            if (item.kind=='section' and item.anchor==name and item.slice_id in by_id
+                                    and len(item.content)>80 and not _has_injection(item.content)
+                                    and not any(w.get('code') in {'injection','partial'} for w in item.warnings)):
+                                exact=by_id[item.slice_id]
+                                return ranked,[exact]+[e for e in selected if e.item.slice_id!=item.slice_id]
                     return ranked,selected
         import passage_plan
         order = selected[:1] + [e for e in ranked if selected and e.item is not selected[0].item]

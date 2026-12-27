@@ -78,3 +78,6 @@ Do not use an official grading launcher for local verification.
 
 ## V6 follow-up (local candidate)
 Set `TRUSTSEARCH_SEC_PRINTED_ROWS=1` in addition to the V5 flags for exact printed SEC financial row selection. This is a narrow optional addition: exact row labels, requested year headers and units must agree in the same existing table; contradictory rows are not promoted. Actual filing HTML remains preferred. Exact two-symbol public Sphinx comparison pages retain the original definition section rather than risky global query compaction.
+
+## V7 verified definition pair
+Set `TRUSTSEARCH_CATALOG_DEFINITION_PAIR=1` in addition to V6 flags. Explicit two-object generic comparisons use independently verified official Sphinx signature definitions and full source-aligned definition slices. A bounded alternate standard SciPy generated-page candidate is used only when the inventory lookup misses, and the actual exact signature and definition must be fetched before it is returned. Definition shortcuts do not apply to parameter-specific, role, or freshness-constrained queries. The development and regression results are independent QA, not official grading.
