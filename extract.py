@@ -30,6 +30,7 @@ from urllib.parse import urljoin
 
 import aiohttp
 import diagnostics
+import http_identity
 from bs4 import BeautifulSoup, Comment, NavigableString, Tag
 from dateutil.parser import parse as parse_date
 from yarl import URL
@@ -672,7 +673,10 @@ async def _follow_redirects_get(
         # so keep the authenticated session on its original origin.
         if url.origin() != start_origin and not isinstance(session.cookie_jar, aiohttp.DummyCookieJar):
             raise ExtractError("blocked", "Login session redirected to another origin.")
-        headers = {"User-Agent": USER_AGENT, "Accept": "text/html,application/xhtml+xml,application/pdf,application/json;q=0.9,*/*;q=0.5"}
+        headers = {
+            "User-Agent": http_identity.user_agent_for_url(url, default=USER_AGENT),
+            "Accept": "text/html,application/xhtml+xml,application/pdf,application/json;q=0.9,*/*;q=0.5",
+        }
         if send_static_cookie and url.origin() == start_origin:
             headers.update(_safe_cookie_header(url, account, allow_private=allow_private))
         async with session.get(url, headers=headers, allow_redirects=False) as resp:
@@ -722,7 +726,10 @@ async def _attempt_form_login(
     async with session.post(
         action_url,
         data=data,
-        headers={"User-Agent": USER_AGENT, "Referer": str(final_login)},
+        headers={
+            "User-Agent": http_identity.user_agent_for_url(action_url, default=USER_AGENT),
+            "Referer": str(final_login),
+        },
         allow_redirects=False,
     ) as resp:
         if resp.status in {301, 302, 303, 307, 308}:

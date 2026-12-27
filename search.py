@@ -22,6 +22,7 @@ from urllib.parse import quote, unquote, urljoin
 
 import aiohttp
 import diagnostics
+import http_identity
 import official
 import tavily
 import api_catalog
@@ -319,7 +320,7 @@ def _ssl_context() -> ssl.SSLContext:
 
 def _request_headers(url: URL, origin: URL, account: dict | None) -> dict[str, str]:
     headers = {
-        "User-Agent": _search_user_agent(),
+        "User-Agent": http_identity.user_agent_for_url(url, default=_search_user_agent()),
         "Accept": "text/html,application/xhtml+xml,application/pdf,application/json,text/plain;q=0.9,*/*;q=0.5",
     }
     if url.origin() == origin:

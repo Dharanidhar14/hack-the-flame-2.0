@@ -16,6 +16,7 @@ from datetime import date
 from typing import Any
 
 import aiohttp
+import http_identity
 from yarl import URL
 import python_inventory
 
@@ -171,7 +172,7 @@ async def _fetch_json(
         if remaining < 0.4:
             return None
 
-    headers = {"User-Agent": user_agent, "Accept": accept}
+    headers = {"User-Agent": http_identity.user_agent_for_url(url, default=user_agent), "Accept": accept}
     timeout = max(0.4, min(4.0, remaining))
     try:
         async with asyncio.timeout(timeout):
