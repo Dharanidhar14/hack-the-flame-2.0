@@ -1607,7 +1607,8 @@ def _extract_embedded_charts(soup: BeautifulSoup) -> list[tuple[str, str]]:
     seen_sigs: set[str] = set()
 
     def _add_chart(obj: Any, fallback_title: str) -> None:
-        formatted = _format_chart_json(obj)
+        target = obj.get("spec") if isinstance(obj, dict) and isinstance(obj.get("spec"), dict) else obj
+        formatted = _format_chart_json(target)
         if not formatted:
             return
         sig = hashlib.sha256(formatted.encode("utf-8")).hexdigest()[:16]
@@ -1615,14 +1616,14 @@ def _extract_embedded_charts(soup: BeautifulSoup) -> list[tuple[str, str]]:
             return
         seen_sigs.add(sig)
         title = ""
-        if isinstance(obj, dict):
-            raw_t = obj.get("title")
+        if isinstance(target, dict):
+            raw_t = target.get("title")
             if isinstance(raw_t, dict):
                 title = clean_text(str(raw_t.get("text") or ""))
             elif isinstance(raw_t, str):
                 title = clean_text(raw_t)
-            if not title and isinstance(obj.get("layout"), dict):
-                lt = obj["layout"].get("title")
+            if not title and isinstance(target.get("layout"), dict):
+                lt = target["layout"].get("title")
                 title = clean_text(str(lt.get("text") if isinstance(lt, dict) else (lt or "")))
         charts.append((title or fallback_title or "Embedded Chart", formatted))
 
@@ -1645,9 +1646,10 @@ def _extract_embedded_charts(soup: BeautifulSoup) -> list[tuple[str, str]]:
     for tag in soup.find_all(True):
         if tag.attrs is None:
             continue
-        for attr in ("data-chart", "data-chart-data", "data-series", "data-plotly", "data-spec"):
-            val = tag.get(attr)
-            if isinstance(val, str) and val.lstrip().startswith(("{", "[")) and len(val) <= 120_000:
+        for attr, val in tag.attrs.items():
+            if not (attr in {"data-series", "data-plotly", "data-spec"} or (attr.startswith("data-") and "chart" in attr.lower())):
+                continue
+            if isinstance(val, str) and val.lstrip().startswith(("{", "[")) and len(val) <= 200_000:
                 try:
                     obj = json.loads(val)
                 except json.JSONDecodeError:
@@ -1714,45 +1716,105 @@ def _format_chart_json(obj: Any) -> str:
             lines.append(" | ".join(row))
         return "\n".join(lines)
 
-    # Highcharts / ECharts shape: { categories / xAxis, series: [{ name, data }] }
+    # Highcharts / ECharts shape: { categories / xAxis, yAxis, series: [{ name, data }] }
     series = obj.get("series")
     if isinstance(series, list) and series:
-        cats = obj.get("categories")
+        def _axis_label(axis: Any) -> str:
+            a = axis[0] if isinstance(axis, list) and axis else axis
+            if not isinstance(a, dict):
+                return ""
+            lbl = a.get("name") or a.get("title")
+            if isinstance(lbl, dict):
+                lbl = lbl.get("text")
+            return clean_text(str(lbl or ""))
+
+        def _fmt_val(v: Any) -> str:
+            if v is None:
+                return ""
+            if isinstance(v, dict):
+                v = v.get("y", v.get("value", ""))
+                if v is None:
+                    return ""
+            return clean_text(str(v))
+
         x_axis = obj.get("xAxis")
+        y_axis = obj.get("yAxis")
+        x_label = _axis_label(x_axis)
+        y_label = _axis_label(y_axis)
+        multi_y = isinstance(y_axis, list) and len(y_axis) > 1
+        if y_label and not multi_y:
+            lines.append(f"Y-axis: {y_label}")
+        def _series_label(series_item: dict, idx: int) -> str:
+            label = clean_text(str(series_item.get("name") or f"Series {idx+1}"))
+            if multi_y:
+                axis_idx = series_item.get("yAxisIndex", series_item.get("yAxis", 0))
+                if isinstance(axis_idx, int) and not isinstance(axis_idx, bool) and 0 <= axis_idx < len(y_axis):
+                    unit = _axis_label(y_axis[axis_idx])
+                    if unit:
+                        label += f" (Y-axis: {unit})"
+            return label
+        cats = obj.get("categories")
         if not isinstance(cats, list) and isinstance(x_axis, dict):
             cats = x_axis.get("categories") or x_axis.get("data")
         elif not isinstance(cats, list) and isinstance(x_axis, list) and x_axis and isinstance(x_axis[0], dict):
             cats = x_axis[0].get("categories") or x_axis[0].get("data")
+        dict_series = [s for s in series[:12] if isinstance(s, dict)]
         if isinstance(cats, list) and cats:
-            header = ["Category"] + [clean_text(str(s.get("name") or f"Series {i+1}")) for i, s in enumerate(series[:12]) if isinstance(s, dict)]
+            header = [x_label or "Category"] + [_series_label(s, i) for i, s in enumerate(dict_series)]
             lines.append(" | ".join(header))
             for idx, cat in enumerate(cats[:80]):
                 row = [clean_text(str(cat))]
-                for s in series[:12]:
-                    if not isinstance(s, dict):
-                        continue
+                for s in dict_series:
                     vals = s.get("data")
-                    cell_v = vals[idx] if isinstance(vals, list) and idx < len(vals) else ""
-                    if isinstance(cell_v, dict):
-                        cell_v = cell_v.get("y", cell_v.get("value", ""))
-                    row.append(clean_text(str(cell_v)))
+                    cell_v = vals[idx] if isinstance(vals, list) and idx < len(vals) else None
+                    row.append(_fmt_val(cell_v))
                 lines.append(" | ".join(row))
         else:
-            for i, s in enumerate(series[:12]):
-                if not isinstance(s, dict):
-                    continue
-                name = clean_text(str(s.get("name") or f"Series {i+1}"))
+            # Align [x, y] coordinate-pair series into a clean source-associated table when present.
+            pair_maps: list[dict[str, str]] = []
+            ordered_xs: list[str] = []
+            seen_xs: set[str] = set()
+            has_pairs = False
+            safe_alignment = True
+            for s in dict_series:
+                pm: dict[str, str] = {}
                 vals = s.get("data")
                 if isinstance(vals, list):
-                    formatted_pts = []
-                    for v in vals[:40]:
-                        if isinstance(v, dict):
-                            lbl = clean_text(str(v.get("name", v.get("x", ""))))
-                            yv = clean_text(str(v.get("y", v.get("value", ""))))
-                            formatted_pts.append(f"{lbl}={yv}" if lbl else yv)
+                    for pt in vals[:120]:
+                        if (isinstance(pt, (list, tuple)) and len(pt) == 2
+                                and isinstance(pt[0], (int, float, str))
+                                and (pt[1] is None or isinstance(pt[1], (int, float, str)))):
+                            xk = clean_text(str(pt[0]))
+                            if xk and xk not in pm:
+                                has_pairs = True
+                                pm[xk] = _fmt_val(pt[1])
+                                if xk not in seen_xs:
+                                    seen_xs.add(xk)
+                                    ordered_xs.append(xk)
+                            else:
+                                safe_alignment = False
                         else:
-                            formatted_pts.append(clean_text(str(v)))
-                    lines.append(f"{name}: " + ", ".join(formatted_pts))
+                            safe_alignment = False
+                pair_maps.append(pm)
+            if has_pairs and ordered_xs and safe_alignment:
+                header = [x_label or "X"] + [_series_label(s, i) for i, s in enumerate(dict_series)]
+                lines.append(" | ".join(header))
+                for xk in ordered_xs[:80]:
+                    lines.append(" | ".join([xk] + [pm.get(xk, "") for pm in pair_maps]))
+            else:
+                for i, s in enumerate(dict_series):
+                    name = _series_label(s, i)
+                    vals = s.get("data")
+                    if isinstance(vals, list):
+                        formatted_pts = []
+                        for v in vals[:40]:
+                            if isinstance(v, dict):
+                                lbl = clean_text(str(v.get("name", v.get("x", ""))))
+                                yv = _fmt_val(v)
+                                formatted_pts.append(f"{lbl}={yv}" if lbl else yv)
+                            else:
+                                formatted_pts.append(_fmt_val(v))
+                        lines.append(f"{name}: " + ", ".join(formatted_pts))
         return "\n".join(lines)
 
     # Plotly / Vega-lite simple shape: { data: [{ x, y, name }] } or { data: { values: [...] } }
@@ -3475,7 +3537,7 @@ def extract_document_from_html(
 
     # Append embedded chart JSON configs if not already extracted.
     for ctitle, cbody in embedded_charts:
-        ctitle_safe, _ = _sanitize_title(ctitle)
+        ctitle_safe, t_qc = _sanitize_title(ctitle)
         safe_clines: list[str] = []
         qc = 0
         qtc = 0
@@ -3487,6 +3549,8 @@ def extract_document_from_html(
             qtc += lqtc
         sanitized = "\n".join(safe_clines)
         warns = []
+        if t_qc:
+            warns.append(make_warning("injection", "Quarantined directive text in embedded chart title."))
         if qc:
             warns.append(make_warning("injection", f"Quarantined {qc} untrusted directive(s) in embedded chart data."))
         if qtc:
@@ -4247,6 +4311,22 @@ def _evidence(slices: list[SliceData], query: str) -> list[_Evidence]:
                 score += 2.5
         if sl.kind == "chart" and _CHART_QUERY_CUE.search(query):
             score += 2
+            # A chart's axis tick labels alone do not carry source-associated values.
+            # Favor an actual structured series only when its axis/header covers query terms
+            # and it contains repeated numeric data rows, not an SVG label dump.
+            chart_lines = sl.content.splitlines()
+            if any(line.startswith("Y-axis:") for line in chart_lines[:3]):
+                data_lines = [line for line in chart_lines[2:] if " | " in line]
+                numeric_rows = sum(1 for line in data_lines[1:]
+                                   if sum(bool(re.search(r"\d", value)) for value in line.split(" | ")) >= 2)
+                header = set(_terms(" ".join(chart_lines[:3])))
+                if numeric_rows >= 2 and len(header & terms) >= 2:
+                    score += 9.0 + min(2.5, 0.55 * len(title & non_year))
+                    twords = [word for word in _terms(sl.title) if not _YEAR.fullmatch(word)]
+                    if len(twords) >= 3 and " " + " ".join(twords) + " " in query_text:
+                        score += 3.0
+                    elif len(twords) >= 5 and " " + " ".join(twords[:5]) + " " in query_text:
+                        score += 3.0
         if (
             len(terms) >= 4
             and max_hits >= 2
