@@ -157,3 +157,16 @@ def test_python_comparative_skips_unused_cycles_fetch_and_preserves_explicit_pat
         deadline=1e12, user_agent="TS/1", as_date_fn=search.as_date, candidate_cls=search.Candidate,
     ))
     assert fetched == []
+
+
+def test_comparative_cutoff_orders_verified_newer_release_before_higher_scored_older():
+    q = "Two most recent stable minor releases of Orchid as of 2024-03-01"
+    ranked = []
+    for version, stamp, score in [("3.10.0", date(2021, 10, 4), 12.0), ("3.11.0", date(2022, 10, 24), 3.0)]:
+        url = "https://orchid.example/downloads/release/" + version + "/"
+        title = "Orchid " + version
+        page = search.read_page(f"<h1>{title}</h1><p>Stable release of Orchid version {version}.</p>")
+        page.final_url = url
+        search._mark_release(search.Candidate(url, title, published=stamp), page)
+        ranked.append((score, {"url": url, "title": title, "why": "Verified release."}, page))
+    assert [r["title"] for r in search.order_results(q, search.Topic(q), ranked)] == ["Orchid 3.11.0", "Orchid 3.10.0"]

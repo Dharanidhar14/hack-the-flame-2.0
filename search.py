@@ -2042,13 +2042,22 @@ def order_results(query: str, topic: Topic, ranked: list[tuple[float, dict, Page
         eligible.append((score, hit, requested, replaced, series, version, target, historical_release, verified_body))
 
     results = []
+    comparative_cutoff = official._historical_two_series_cutoff(query, as_date)
+    release_dates = {source_key(URL(p.final_url or h["url"])): p.resolved_release[1]
+                     for _, h, p in ranked if p and p.resolved_release and _requested_release(query, p)}
     for score, hit, requested, replaced, series, version, target, historical_release, verified_body in eligible:
         older = version < newest.get(series, ())
         if older and not replaced:
             hit["why"] = "Older version. " + hit["why"]
         stale = (older or replaced) and not (history or requested)
         results.append(((not stale, historical_release, score), hit, target, verified_body))
-    results.sort(key=lambda pair: pair[0], reverse=True)
+    if comparative_cutoff:
+        # For explicitly newest historical release pairs, verified publication dates
+        # take precedence over incidental lexical-score differences.
+        results.sort(key=lambda pair: (pair[0][0], pair[0][1],
+                     release_dates.get(source_key(URL(pair[2])), date.min), pair[0][2]), reverse=True)
+    else:
+        results.sort(key=lambda pair: pair[0], reverse=True)
     unique = {}
     for pair in results:
         _, hit, target, _ = pair
