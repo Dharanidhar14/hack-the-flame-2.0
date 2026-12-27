@@ -3827,6 +3827,36 @@ def _resolve_row_slice(doc: ParsedDocument, slice_id: str) -> SliceData | None:
                      content.lower(), parent.order)
 
 
+def _row_label_cell(cells: list[str]) -> str:
+    """Return the entity/label cell of a table row, skipping a leading numeric rank/index column."""
+    if not cells:
+        return ""
+    first = cells[0].strip()
+    if len(cells) >= 2 and (not first or re.fullmatch(r"#?\d+(?:\s*[\u2013\u2014-]\s*\d+)?\.?\*?", first)):
+        for cell in cells[1:]:
+            val = cell.strip()
+            if val and not re.fullmatch(r"#?\d+(?:\s*[\u2013\u2014-]\s*\d+)?\.?\*?", val):
+                return val
+    return first
+
+
+def _row_has_numeric_data(cells: list[str], label_cell: str) -> bool:
+    """Return True if a row contains numeric values outside its rank/index and label cells."""
+    skipped_label = False
+    for idx, cell in enumerate(cells):
+        val = cell.strip()
+        if not val:
+            continue
+        if idx == 0 and re.fullmatch(r"#?\d+(?:\s*[\u2013\u2014-]\s*\d+)?\.?\*?", val) and label_cell != val:
+            continue
+        if not skipped_label and val == label_cell:
+            skipped_label = True
+            continue
+        if re.search(r"\d", val):
+            return True
+    return False
+
+
 def _focused_table_slices(doc: ParsedDocument, query: str) -> list[SliceData]:
     """Build deterministic multi-row table slices enforced against final rendered token budget.
 
@@ -3862,7 +3892,7 @@ def _focused_table_slices(doc: ParsedDocument, query: str) -> list[SliceData]:
         for idx, (row, is_sub) in enumerate(tbl.entries, start=1):
             if is_sub:
                 continue
-            first_list = _terms(row[0]) if row else []
+            first_list = _terms(_row_label_cell(row)) if row else []
             first_terms = set(first_list)
             row_terms = set(_terms(" ".join(row)))
             row_df.update(row_terms & non_year)
@@ -3989,6 +4019,8 @@ class _Evidence:
     best_sent_hits: set[str] = field(default_factory=set)
     best_sent_len: int = 0
     non_majority: bool = False
+    header_hits: set[str] = field(default_factory=set)
+    exact_label_numeric_row: bool = False
 
 
 _CODE_QUERY = re.compile(
@@ -4054,6 +4086,7 @@ def _evidence(slices: list[SliceData], query: str) -> list[_Evidence]:
         best_sent_hits: set[str] = set()
         best_sent_len = 0
         header_seen = False
+        header_terms: set[str] = set()
         shared_terms: set[str] = set(_terms(sl.title))
         base_series = re.sub(r"-part-\d+$", "", sl.slice_id)
         is_non_maj = False
@@ -4064,6 +4097,7 @@ def _evidence(slices: list[SliceData], query: str) -> list[_Evidence]:
                     _in_non_majority_series.add(base_series)
             elif "-part-" in sl.slice_id and base_series in _in_non_majority_series:
                 is_non_maj = True
+        exact_label_numeric_row = False
         for line in sl.content.splitlines():
             if not line or line.startswith(("##", "[quarantined", "[Provenance:")):
                 continue
@@ -4072,22 +4106,37 @@ def _evidence(slices: list[SliceData], query: str) -> list[_Evidence]:
                 header_seen = True
                 continue
             if sl.kind == "table" and not header_seen and " | " in line:
-                shared_terms.update(_terms(line))
+                hdr_toks = set(_terms(line))
+                header_terms.update(hdr_toks)
+                shared_terms.update(hdr_toks)
             matched = set(_terms(line)) & terms
             hits.update(matched)
             if not matched:
                 continue
             row = sl.kind == "table" and " | " in line
             is_data_row = row and header_seen
-            first = line.split(" | ", 1)[0] if row else line
-            anchors = set(_terms(first)) & terms if row else matched
+            cells = [c.strip() for c in line.split(" | ")] if row else []
+            first = _row_label_cell(cells) if row else line
+            first_terms = _terms(first) if row else []
+            anchors = set(first_terms) & terms if row else matched
+            exact_row_label = bool(
+                is_data_row
+                and anchors
+                and first_terms
+                and (set(first_terms) & non_year)
+                and " " + " ".join(first_terms) + " " in query_text
+            )
             if is_data_row:
                 unique_row_anchors = ((set(_terms(line)) - shared_terms) | (anchors - shared_terms)) & non_year
                 if unique_row_anchors and (unique_row_anchors - row_anchors or (anchors & non_year)):
                     matched_rows += 1
                     row_anchors.update(unique_row_anchors)
+                if exact_row_label and _row_has_numeric_data(cells, first) and not _has_injection(line):
+                    exact_label_numeric_row = True
             weight = len(matched) + len(anchors) + bool(re.search(r"\d", line))
-            if row and anchors and " " + " ".join(_terms(first)) + " " in query_text:
+            if exact_row_label:
+                weight += 2
+            elif row and anchors and first_terms and " " + " ".join(first_terms) + " " in query_text:
                 weight += 2
             if not row and sl.kind != "table" and len(matched) >= 2:
                 for sent in re.split(r'(?<=[.!?;])\s+(?=[A-Z"\'\u201c])', line):
@@ -4111,8 +4160,13 @@ def _evidence(slices: list[SliceData], query: str) -> list[_Evidence]:
                         and ("(part " in sl.title or sl.title.casefold() in _GENERIC_HEADINGS)
                         and not _has_injection(line)):
                     label = line
+        header_hits = (header_terms & terms) - {"table", "name", "rank", "value", "values", "no", "id"}
         rows.append(_Evidence(
-            sl, hits, focus, label, matched_rows=matched_rows, row_anchors=row_anchors,
+            sl, hits, focus, label,
+            matched_rows=matched_rows,
+            row_anchors=row_anchors,
+            header_hits=header_hits,
+            exact_label_numeric_row=exact_label_numeric_row,
             best_sent_hits=best_sent_hits, best_sent_len=best_sent_len, non_majority=is_non_maj,
         ))
         if code_symbols:
@@ -4185,7 +4239,11 @@ def _evidence(slices: list[SliceData], query: str) -> list[_Evidence]:
                 score += 1.4 * min(4, evidence.matched_rows - 1)
             if evidence.row_anchors and non_year:
                 score += 2.0 * (len(evidence.row_anchors) / len(non_year))
-            if sl.batch_group and evidence.matched_rows >= 2:
+            if evidence.exact_label_numeric_row:
+                score += 2.8
+            if evidence.header_hits and (evidence.exact_label_numeric_row or evidence.matched_rows >= 1):
+                score += min(3.6, 1.2 * len(evidence.header_hits))
+            if sl.batch_group and (evidence.matched_rows >= 2 or evidence.exact_label_numeric_row):
                 score += 2.5
         if sl.kind == "chart" and _CHART_QUERY_CUE.search(query):
             score += 2
