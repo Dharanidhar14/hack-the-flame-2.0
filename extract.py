@@ -3829,33 +3829,71 @@ def _focused_table_slices(doc: ParsedDocument, query: str) -> list[SliceData]:
         if small and not parent_prefix:
             continue
         shared = set(_terms(tbl.title + " " + " ".join(tbl.headers)))
-        scored: list[tuple[float, set[str], int]] = []
+        # Compute per-table row document frequency so ubiquitous cell tokens
+        # (e.g. a shared namespace prefix repeated across >35% of rows) do not
+        # dilute rare exact row identifiers.
+        row_df: Counter = Counter()
+        row_cache: list[tuple[int, list[str], set[str], set[str], str]] = []
         for idx, (row, is_sub) in enumerate(tbl.entries, start=1):
             if is_sub:
                 continue
-            first_terms = set(_terms(row[0])) if row else set()
+            first_list = _terms(row[0]) if row else []
+            first_terms = set(first_list)
             row_terms = set(_terms(" ".join(row)))
-            label_hits = first_terms & non_year
-            unique_hits = (row_terms - shared) & non_year
+            row_df.update(row_terms & non_year)
+            row_cache.append((idx, row, first_terms, row_terms, " ".join(first_list)))
+        rare_in_tbl = {
+            t for t, cnt in row_df.items()
+            if t not in shared and data_row_count >= 15 and (cnt / data_row_count) <= 0.25
+        }
+        ubiquitous = {
+            t for t, cnt in row_df.items()
+            if rare_in_tbl and data_row_count >= 15 and (cnt / data_row_count) > 0.35
+        }
+        effective_shared = shared | ubiquitous
+        scored: list[tuple[float, set[str], int, bool, set[str]]] = []
+        for idx, row, first_terms, row_terms, first_norm in row_cache:
+            label_hits = (first_terms - ubiquitous) & non_year
+            unique_hits = (row_terms - effective_shared) & non_year
             if not label_hits and not unique_hits:
                 continue
             row_hits = label_hits | unique_hits
-            phrase_bonus = 3.0 if (label_hits and " " + " ".join(_terms(row[0])) + " " in query_text) else 0.0
-            row_score = 2.0 * len(label_hits) + len(unique_hits) + phrase_bonus
-            scored.append((row_score, row_hits, idx))
+            exact_label = bool(label_hits and first_norm and f" {first_norm} " in query_text)
+            idf_sum = sum(
+                math.log1p((data_row_count - row_df[t] + 0.5) / (row_df[t] + 0.5))
+                / math.log1p(data_row_count + 1)
+                for t in row_hits
+            )
+            phrase_bonus = 4.0 if exact_label else 0.0
+            row_score = 2.0 * len(label_hits) + idf_sum + phrase_bonus
+            scored.append((row_score, row_hits, idx, exact_label, label_hits))
         if not scored:
             continue
         if parent_prefix:
             # Header/year overlap alone cannot connect a different nested breakdown.
-            child_terms = set().union(*(hits for _, hits, _ in scored))
+            child_terms = set().union(*(hits for _, hits, _, _, _ in scored))
             if not child_terms - set(_terms(parent_label)) - shared:
                 parent_prefix = ""
         if not parent_prefix and (small or (not tbl.is_split and len(scored) < 2)):
             continue
-        # A lone shared word (e.g. "operating") is weak when a more specific
-        # label already covers it. Keep all peers when the query itself is broad.
-        specific = set().union(*(hits for score, hits, _ in scored if score > 3))
-        remaining = [row for row in scored if row[0] > 3 or row[1] - specific]
+        # When exact first-column label matches exist, prefer only those exact rows
+        # plus any non-exact row that contributes a genuinely rare uncovered term.
+        exact_rows = [row for row in scored if row[3]]
+        if exact_rows:
+            exact_terms = set().union(*(r[1] for r in exact_rows))
+            rare_non_exact = [
+                r for r in scored
+                if not r[3] and any(
+                    data_row_count < 15 or (row_df[t] / data_row_count) <= 0.03
+                    for t in (r[4] - exact_terms)
+                )
+            ]
+            remaining = exact_rows + rare_non_exact
+        else:
+            # A lone shared word (e.g. "operating") is weak when a more specific
+            # label already covers it. Keep all peers when the query itself is broad.
+            specific = set().union(*(hits for score, hits, _, _, _ in scored if score > 3))
+            remaining = [row for row in scored if row[0] > 3 or row[1] - specific]
         ordered_indices = []
         covered = set()
         while remaining:
@@ -4041,10 +4079,31 @@ def _evidence(slices: list[SliceData], query: str) -> list[_Evidence]:
         sl = evidence.item
         title = set(_terms(sl.title))
         # Binary term frequency prevents repeated boilerplate from winning.
-        weight = sum(idf[t] * (1 + 0.5 * (t in title) + 0.6 * (t in evidence.focus)
-                               + 0.8 * bool(_YEAR.fullmatch(t))) for t in evidence.hits)
+        # Discount stray 1-character alphabetic tokens (e.g. possessive 's').
+        weight = sum(
+            idf[t] * (0.15 if (len(t) == 1 and t.isalpha()) else 1.0) * (
+                1 + 0.5 * (t in title) + 0.6 * (t in evidence.focus)
+                + 0.8 * bool(_YEAR.fullmatch(t))
+            )
+            for t in evidence.hits
+        )
         length = 2.2 / (1 + 1.2 * (0.65 + 0.35 * sl.tokens / mean))
         score = weight * length + 2 * len(evidence.hits) / len(terms)
+        # Prioritize compact, dense validated fact groups (structured Key: Value lines
+        # with concrete values/dates) when the query asks for multiple attributes.
+        if sl.kind != "table" and len(terms) >= 4 and len(evidence.hits) >= 2 and sl.tokens <= 360:
+            kv_lines = 0
+            kv_with_value = 0
+            for ln in sl.content.splitlines():
+                if not ln or ln.startswith(("##", "[quarantined", "[Provenance:", "http")):
+                    continue
+                m_kv = re.match(r"^([A-Za-z][A-Za-z0-9 /()-]{1,42}):\s+(.+)$", ln.strip())
+                if m_kv and not m_kv.group(2).lstrip().startswith(("//", "http")):
+                    kv_lines += 1
+                    if re.search(r"\d", m_kv.group(2)):
+                        kv_with_value += 1
+            if kv_lines >= 2 and kv_with_value >= 1:
+                score += min(2.2, 0.7 * kv_lines + 0.5 * kv_with_value)
         if entities:
             text = " " + " ".join(_terms(sl.title + " " + sl.content)) + " "
             score += sum(1.5 for entity in entities if " " + " ".join(entity) + " " in text)
@@ -4061,6 +4120,8 @@ def _evidence(slices: list[SliceData], query: str) -> list[_Evidence]:
                 score += 1.4 * min(4, evidence.matched_rows - 1)
             if evidence.row_anchors and non_year:
                 score += 2.0 * (len(evidence.row_anchors) / len(non_year))
+            if sl.batch_group and evidence.matched_rows >= 2:
+                score += 2.5
         if sl.kind == "chart" and _CHART_QUERY_CUE.search(query):
             score += 2
         if (
@@ -4097,14 +4158,26 @@ def _prefer_focused(ranked: list[_Evidence], doc: ParsedDocument) -> list[_Evide
     # A plain slice can still have evidence (e.g. a separate row or note)
     # that was not included in the focused result.
     result = []
+    emitted_tables: set[str] = set()
     for entry in ranked:
         sid = entry.item.slice_id
         if entry.item.batch_group:
-            batch = groups.pop(entry.item.batch_group, [])
-            result.extend(sorted(batch, key=lambda e: e.item.batch))
+            bg = entry.item.batch_group
+            batch = groups.pop(bg, [])
+            if batch:
+                result.extend(sorted(batch, key=lambda e: e.item.batch))
+                emitted_tables.add(bg)
             continue
         if entry.item.kind == "table":
             table_id = sid if sid in doc.tables_by_id else re.sub(r"-part-\d+$", "", sid)
+            if table_id in groups:
+                batch = groups.pop(table_id, [])
+                if batch:
+                    result.extend(sorted(batch, key=lambda e: e.item.batch))
+                    emitted_tables.add(table_id)
+                continue
+            if table_id in emitted_tables:
+                continue
             if table_id in covered and entry.hits <= covered[table_id]:
                 continue
         result.append(entry)
