@@ -2717,7 +2717,13 @@ def extract_document_from_html(
     is_login = _looks_like_login_wall(html, soup=raw_soup)
 
     saw_hidden_injection = _strip_hidden_and_chrome(raw_soup)
+    nav_injection=False
+    if os.environ.get("TRUSTSEARCH_NAV_EVIDENCE","0")=="1" and not is_login:
+        import nav_evidence
+        nav_injection=nav_evidence.prune(raw_soup,_node_is_user_content,_has_injection)
     doc_warnings: list[dict[str, str]] = []
+    if nav_injection:
+        doc_warnings.append(make_warning("injection","Quarantined prompt-injection text in discarded navigation."))
     if saw_hidden_injection:
         doc_warnings.append(
             make_warning("injection", "Quarantined hidden or comment-embedded prompt-injection text.")
@@ -4806,6 +4812,20 @@ def select_source_evidence(doc, query, *, allow_plan=True):
             exact=next((x for x in ranked if x.item.slice_id=="official-release-proof"),None)
             if exact:
                 return ranked,[exact]+[e for e in selected if e.item.slice_id!=exact.item.slice_id]
+    if allow_plan and os.environ.get("TRUSTSEARCH_NAV_EVIDENCE","0")=="1":
+        import nav_evidence
+        exact=nav_evidence.exact_name_definition(doc,query,ranked,_has_injection)
+        if exact:
+            return ranked,[exact]+[e for e in selected if e.item.slice_id!=exact.item.slice_id]
+        intro=nav_evidence.broad_comparison_section(doc,query,ranked,_has_injection,selected[0] if selected else None)
+        if intro:
+            compact=nav_evidence.intro_prefix(doc,intro,_split_sentences_quote_aware,_has_injection)
+            if compact:
+                pid,(title,content,inherited)=compact
+                item=SliceData(pid,"section",title,content,estimate_tokens(content),warnings=inherited)
+                first=_Evidence(item,set(_terms(content)),set(),"",score=intro.score)
+                return ranked,[first]+[e for e in selected if e.item.slice_id!=intro.item.slice_id]
+            return ranked,[intro]+[e for e in selected if e.item.slice_id!=intro.item.slice_id]
     if allow_plan and os.environ.get("TRUSTSEARCH_PYTHON_CURRENT_CATALOG","0")=="1":
         import python_current_catalog
         cls=python_current_catalog.exact_class_slice(doc,query,ranked,_has_injection)
