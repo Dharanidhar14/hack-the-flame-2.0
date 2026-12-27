@@ -103,3 +103,57 @@ def test_resolve_nodejs_and_stale_warning_preserved(monkeypatch):
     assert len(res) == 1
     assert res[0]["url"] == "https://nodejs.org/en/blog/release/v20.9.0"
     assert "Possibly superseded." in res[0]["why"]
+
+
+def test_python_comparative_skips_unused_cycles_fetch_and_preserves_explicit_patches(monkeypatch):
+    fetched: list[str] = []
+
+    async def fake_fetch(session, url, **kw):
+        fetched.append(url)
+        if url == official.PYTHON_DOWNLOADS_API_URL:
+            return [
+                {"name": "Python 3.12.0", "slug": "python-3120", "is_published": True, "pre_release": False, "release_date": "2023-10-02T00:00:00Z"},
+                {"name": "Python 3.11.4", "slug": "python-3114", "is_published": True, "pre_release": False, "release_date": "2023-06-06T00:00:00Z"},
+                {"name": "Python 3.11.3", "slug": "python-3113", "is_published": True, "pre_release": False, "release_date": "2023-04-04T00:00:00Z"},
+                {"name": "Python 3.11.0", "slug": "python-3110", "is_published": True, "pre_release": False, "release_date": "2022-10-24T00:00:00Z"},
+            ]
+        if url == official.PYTHON_RELEASE_CYCLE_URL:
+            return {"3.11": {"status": "security", "first_release": "2022-10-24", "end_of_life": "2027-10"}}
+        return None
+
+    monkeypatch.setattr(official, "_fetch_json", fake_fetch)
+
+    # 1) Comparative two-series query fetches ONLY downloads JSON (never cycles).
+    leads = asyncio.run(official.resolve_python(
+        None, "What are the two most recent stable minor releases of Python as of 2024-03-01?",
+        deadline=1e12, user_agent="TS/1", as_date_fn=search.as_date, candidate_cls=search.Candidate,
+    ))
+    assert fetched == [official.PYTHON_DOWNLOADS_API_URL]
+    assert [l.url for l in leads] == [
+        "https://www.python.org/downloads/release/python-3120/",
+        "https://www.python.org/downloads/release/python-3110/",
+    ]
+
+    # 2) Explicit patch comparison (3.11.3 / 3.11.4) keeps cycles + exact patch resolution intact.
+    fetched.clear()
+    leads_p = asyncio.run(official.resolve_python(
+        None, "Compare release dates of Python 3.11.3 and 3.11.4",
+        deadline=1e12, user_agent="TS/1", as_date_fn=search.as_date, candidate_cls=search.Candidate,
+    ))
+    assert official.PYTHON_RELEASE_CYCLE_URL in fetched
+    assert "https://www.python.org/downloads/release/python-3113/" in [l.url for l in leads_p]
+    assert "https://www.python.org/downloads/release/python-3114/" in [l.url for l in leads_p]
+
+    # 3) Future cutoff and non-release intent do NOT enter the comparative shortcut.
+    fetched.clear()
+    asyncio.run(official.resolve_python(
+        None, "What are the two most recent stable minor releases of Python as of 2099-01-01?",
+        deadline=1e12, user_agent="TS/1", as_date_fn=search.as_date, candidate_cls=search.Candidate,
+    ))
+    assert fetched == []
+    fetched.clear()
+    asyncio.run(official.resolve_python(
+        None, "Two most useful Python libraries for HTTP",
+        deadline=1e12, user_agent="TS/1", as_date_fn=search.as_date, candidate_cls=search.Candidate,
+    ))
+    assert fetched == []

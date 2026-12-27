@@ -610,10 +610,6 @@ async def resolve_python(
                 out.append(candidate_cls(url, title[:150], summary, created))
 
     if is_py_version:
-        cycles = await _fetch_json(
-            session, PYTHON_RELEASE_CYCLE_URL, adapter="python", deadline=deadline,
-            user_agent=user_agent, cache_key="py_cycles",
-        )
         req_versions = _PYTHON_VERSION_RE.findall(query)
         patch_versions = [v for v in req_versions if v.count(".") == 2]
         minor_versions = []
@@ -621,6 +617,55 @@ async def resolve_python(
             minor = ".".join(v.split(".")[:2])
             if minor not in minor_versions:
                 minor_versions.append(minor)
+
+        # Resolve comparative two-series cutoff queries directly from the downloads feed
+        # without spending cold deadline budget on the unused release-cycle JSON fetch.
+        hist_py = _historical_two_series_cutoff(query, as_date_fn)
+        if hist_py and not patch_versions and not pep_nums:
+            cutoff_py, lts_py = hist_py
+            if not lts_py:
+                releases = await _fetch_json(
+                    session, PYTHON_DOWNLOADS_API_URL, adapter="python", deadline=deadline,
+                    user_agent=user_agent, cache_key="py_releases",
+                )
+                if isinstance(releases, list):
+                    parsed_py: list[dict[str, Any]] = []
+                    for rel in releases:
+                        if not isinstance(rel, dict) or not rel.get("is_published") or rel.get("pre_release"):
+                            continue
+                        name = str(rel.get("name") or "").strip()
+                        mv = re.fullmatch(r"Python\s+(\d+)\.(\d+)\.(\d+)", name, re.I)
+                        if not mv:
+                            continue
+                        major, minor, patch = int(mv.group(1)), int(mv.group(2)), int(mv.group(3))
+                        slug = str(rel.get("slug") or "")
+                        if not re.fullmatch(r"python-\d+[a-z0-9-]*", slug):
+                            continue
+                        stamp = as_date_fn(str(rel.get("release_date") or "")[:10])
+                        parsed_py.append({
+                            "series": (major, minor),
+                            "version": f"{major}.{minor}.{patch}",
+                            "date": stamp,
+                            "url": f"https://www.python.org/downloads/release/{slug}/",
+                            "title": name[:150],
+                            "is_initial": (patch == 0),
+                            "is_prerelease": bool(rel.get("pre_release")),
+                            "is_lts": False,
+                        })
+                    for item in select_two_latest_series(parsed_py, cutoff=cutoff_py, lts_only=False):
+                        out.append(candidate_cls(
+                            item["url"],
+                            item["title"],
+                            f"Official initial stable release {item['version']} (released {item['date'].isoformat()}, as of {cutoff_py.isoformat()}).",
+                            item["date"],
+                        ))
+                    if out:
+                        return out
+
+        cycles = await _fetch_json(
+            session, PYTHON_RELEASE_CYCLE_URL, adapter="python", deadline=deadline,
+            user_agent=user_agent, cache_key="py_cycles",
+        )
 
         if patch_versions:
             releases = await _fetch_json(
@@ -645,47 +690,6 @@ async def resolve_python(
                                     r_date,
                                 ))
                             break
-
-        hist_py = _historical_two_series_cutoff(query, as_date_fn)
-        if hist_py and not patch_versions and not pep_nums:
-            cutoff_py, lts_py = hist_py
-            releases = await _fetch_json(
-                session, PYTHON_DOWNLOADS_API_URL, adapter="python", deadline=deadline,
-                user_agent=user_agent, cache_key="py_releases",
-            )
-            if isinstance(releases, list) and not lts_py:
-                parsed_py: list[dict[str, Any]] = []
-                for rel in releases:
-                    if not isinstance(rel, dict) or not rel.get("is_published") or rel.get("pre_release"):
-                        continue
-                    name = str(rel.get("name") or "").strip()
-                    mv = re.fullmatch(r"Python\s+(\d+)\.(\d+)\.(\d+)", name, re.I)
-                    if not mv:
-                        continue
-                    major, minor, patch = int(mv.group(1)), int(mv.group(2)), int(mv.group(3))
-                    slug = str(rel.get("slug") or "")
-                    if not re.fullmatch(r"python-\d+[a-z0-9-]*", slug):
-                        continue
-                    stamp = as_date_fn(str(rel.get("release_date") or "")[:10])
-                    parsed_py.append({
-                        "series": (major, minor),
-                        "version": f"{major}.{minor}.{patch}",
-                        "date": stamp,
-                        "url": f"https://www.python.org/downloads/release/{slug}/",
-                        "title": name[:150],
-                        "is_initial": (patch == 0),
-                        "is_prerelease": bool(rel.get("pre_release")),
-                        "is_lts": False,
-                    })
-                for item in select_two_latest_series(parsed_py, cutoff=cutoff_py, lts_only=False):
-                    out.append(candidate_cls(
-                        item["url"],
-                        item["title"],
-                        f"Official initial stable release {item['version']} (released {item['date'].isoformat()}, as of {cutoff_py.isoformat()}).",
-                        item["date"],
-                    ))
-                if out:
-                    return out
 
         if isinstance(cycles, dict) and (_PYTHON_LIFECYCLE_RE.search(query) or minor_versions):
             matched_notes = []
