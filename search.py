@@ -2212,6 +2212,19 @@ async def fetch_page(session, candidate: Candidate, account, *, deadline: float 
                 address, html = await download(session, candidate.url, account)
             truncated = False
         proof=None
+        patch_row=getattr(candidate,"patch_release",None)
+        if (os.environ.get("TRUSTSEARCH_PATCH_RELEASES","0")=="1" and patch_row is not None):
+            import patch_catalog
+            patch_proof=await asyncio.to_thread(patch_catalog.proof,address,html) if account is None and not truncated and address==candidate.url else None
+            if (not patch_proof or patch_proof.project!=patch_row.project
+                    or patch_proof.version!=patch_row.number or patch_proof.stamp!=patch_row.stamp
+                    or _has_injection(patch_proof.title+" "+patch_proof.date_text)):
+                return None
+            page=Page(patch_proof.title,[Passage(patch_proof.date_text,patch_proof.title)],patch_proof.stamp,False)
+            page.final_url=address
+            page.release_proof=patch_proof
+            page.resolved_release=(patch_proof.version,patch_proof.stamp)
+            return page
         if os.environ.get("TRUSTSEARCH_RELEASE_CATALOG","0")=="1" and account is None and not truncated and getattr(candidate,"verified_release_catalog",False):
             proof=await asyncio.to_thread(release_catalog.page_proof,address,html)
             if proof and (proof.stamp!=candidate.published or _has_injection(proof.title+" "+proof.date_text)):
@@ -2574,6 +2587,27 @@ async def find(request: dict) -> dict:
         else:
             off_leads: list[Candidate] = []
             off_used: list[str] = []
+            if (os.environ.get("TRUSTSEARCH_PATCH_RELEASES","0")=="1" and not hint
+                    and "source" not in request and "account" not in request
+                    and not tavily.query_looks_private(query)):
+                import patch_catalog
+                if patch_catalog.intent(query):
+                    patch_leads=await patch_catalog.resolve(session,query,min(deadline-6,time.monotonic()+3.5),_search_user_agent(),Candidate)
+                    if patch_leads:
+                        lead=patch_leads[0]
+                        proof_deadline=min(deadline-3.5,time.monotonic()+3.5)
+                        fetched=await _gather_pages_until((fetch_page(session,lead,None,deadline=proof_deadline),),proof_deadline)
+                        verified=fetched[0] if fetched else None
+                        age=(datetime.now(timezone.utc).date()-lead.published).days if lead.published else None
+                        if (verified and verified.release_proof and verified.resolved_release
+                                and (max_age is None or age is not None and 0<=age<=max_age)):
+                            p=verified.release_proof
+                            detail=p.title+" — "+p.date_text if p.date_text!=p.title else p.title
+                            if not (_has_injection(detail) or INSTRUCTION.search(detail)):
+                                diagnostics.search_outcome(reason="ok",official_hits=1,official_sources=1)
+                                diagnostics.retrieval(1,1,1)
+                                return {"results":[{"url":lead.url,"title":p.title[:150],"date":p.stamp.isoformat(),
+                                    "trust":source_trust(URL(lead.url),p.title,True),"why":detail}]}
             off_deadline = min(deadline - 5.0, time.monotonic() + 4.5)
             names = () if "account" in request or "source" in request else api_catalog.symbols(query)
             catalog = await api_catalog.lookup(session, names, off_deadline, _search_user_agent())

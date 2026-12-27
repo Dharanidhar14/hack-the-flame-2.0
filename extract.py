@@ -3638,6 +3638,16 @@ def extract_document_from_html(
             doc_date=proof.stamp.isoformat()
             page_title=proof.title
 
+    if os.environ.get("TRUSTSEARCH_PATCH_RELEASES","0")=="1" and not is_login:
+        import patch_catalog
+        patch_proof=patch_catalog.proof(url,html)
+        if patch_proof and not _has_injection(patch_proof.title+" "+patch_proof.date_text):
+            text="## "+patch_proof.title
+            if patch_proof.date_text!=patch_proof.title:text+="\n\n"+patch_proof.date_text
+            sid=_assign_stable_id("patch-release-proof","section",text[:120],used_ids)
+            slices.append(SliceData(sid,"section",patch_proof.title,text,estimate_tokens(text),order=len(slices)))
+            doc_date=patch_proof.stamp.isoformat()
+            page_title=patch_proof.title
     return ParsedDocument(
         url=url,
         page_title=page_title,
@@ -4810,6 +4820,13 @@ def select_source_evidence(doc, query, *, allow_plan=True):
         import release_catalog
         if release_catalog.project_for(query):
             exact=next((x for x in ranked if x.item.slice_id=="official-release-proof"),None)
+            if exact:
+                return ranked,[exact]+[e for e in selected if e.item.slice_id!=exact.item.slice_id]
+    if allow_plan and os.environ.get("TRUSTSEARCH_PATCH_RELEASES","0")=="1":
+        import patch_catalog
+        sel=patch_catalog.intent(query)
+        if sel and patch_catalog._page_project(doc.url)==sel.project:
+            exact=next((x for x in ranked if x.item.slice_id=="patch-release-proof"),None)
             if exact:
                 return ranked,[exact]+[e for e in selected if e.item.slice_id!=exact.item.slice_id]
     if allow_plan and os.environ.get("TRUSTSEARCH_NAV_EVIDENCE","0")=="1":
