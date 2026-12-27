@@ -1634,13 +1634,148 @@ async def _catalog_page(session, lead, deadline):
         return None
 
 
+_UNVERIFIED_WHY = (
+    "Title or URL match only.",
+    "Listing only, page unverified.",
+    "Check source for evidence.",
+    "Possibly superseded.",
+)
+_MULTI_DOC_CUE = re.compile(
+    r"\b(?:compare|comparison|versus|vs\.?|differences?\s+between|contrast|between\b.{1,80}\band)\b",
+    re.I,
+)
+_CLAUSE_SPLIT = re.compile(r"\b(?:and|vs\.?|versus)\b|,", re.I)
+_ANCHOR_ENTITY = re.compile(r"\b([A-Z][A-Za-z0-9]*(?:\.[A-Za-z0-9]+)*|[a-z][a-z0-9]*\.[a-z]{2,4})\b")
+_GENERIC_ANCHORS = frozenset({
+    "compare", "comparison", "versus", "vs", "difference", "differences", "between",
+    "contrast", "both", "what", "how", "when", "where", "which", "who", "why",
+    "does", "do", "is", "are", "was", "were", "can", "will", "should", "would",
+    "list", "show", "find", "give", "get", "check", "explain", "describe", "tell",
+    "according", "per", "using", "via", "about", "latest", "current", "recent",
+    "official", "annual", "quarterly", "monthly", "daily", "report", "reports",
+    "release", "releases", "notes", "guide", "docs", "documentation", "manual",
+    "table", "section", "sec", "chapter", "appendix", "part", "item", "form",
+    "total", "net", "gross", "free", "operating", "income", "assets", "debt",
+    "cash", "flow", "revenue", "profit", "earnings", "balance", "sheet", "sheets",
+    "status", "version", "versions", "history", "policy", "rules", "rule", "limits",
+    "limit", "window", "size", "sizes", "timeout", "delay", "retry", "date", "dates",
+    "schedule", "overview", "summary", "details", "spec", "specification",
+    "specifications", "inc", "corp", "ltd", "plc", "llc", "group", "holdings",
+    "company", "co", "the", "and", "for", "from", "with", "rfc", "pep", "sec",
+    "edgar", "http", "https", "tls", "ssl", "tcp", "udp", "api", "cli", "sdk",
+    "lts", "eur", "usd", "gbp", "json", "html", "xml", "pdf", "csv", "sql",
+    "url", "uri", "cpu", "ram", "gpu", "css", "dom", "faq", "utc", "gmt",
+    "pst", "est", "ist", "fy", "q1", "q2", "q3", "q4", "new", "old", "end",
+    "life", "eol", "python",
+})
+
+
 def _catalog_verified(name, page, hit):
     if not page or page.replaced or page.superseded or not hit:
         return False
-    if any(t in hit["why"] for t in ("Title or URL match only.", "Listing only, page unverified.",
-                                      "Check source for evidence.", "Possibly superseded.")):
+    if any(t in hit["why"] for t in _UNVERIFIED_WHY):
         return False
     return page.catalog_symbol == name
+
+
+def _query_github_repos(query: str) -> list[tuple[str, str]]:
+    repos: list[tuple[str, str]] = []
+    for m in official._GH_URL_RE.finditer(query):
+        owner, repo = m.group(1), m.group(2).removesuffix(".git")
+        pair = (owner, repo)
+        if owner and repo and pair not in repos:
+            repos.append(pair)
+    if official._GH_RELEASE_CUE_RE.search(query):
+        for m in official._GH_SLASH_RE.finditer(query):
+            owner, repo = m.group(1), m.group(2).removesuffix(".git")
+            if "." in owner or "." in repo:
+                continue
+            if owner.casefold() in official._NON_REPO_TOKENS or repo.casefold() in official._NON_REPO_TOKENS:
+                continue
+            if owner.isdigit() or repo.isdigit():
+                continue
+            pair = (owner, repo)
+            if pair not in repos:
+                repos.append(pair)
+    return repos
+
+
+def _official_covers_request(
+    query: str,
+    verified_pairs: list[tuple[Candidate, Page]],
+    topic: Topic,
+    role: set[str],
+    hint: str,
+) -> bool:
+    """Return True only when verified official pages cover every requested artifact/entity."""
+    if not verified_pairs:
+        return False
+
+    # If a role hint applies, require at least one verified page with query+role evidence.
+    if hint and role:
+        if not any(
+            (topic.terms & topic_words(p.context)) and (role & topic_words(p.context))
+            for _, page in verified_pairs
+            for p in page.passages
+        ):
+            return False
+
+    # Explicit artifact IDs must be matched by the retrieved page's own URL or title,
+    # never merely mentioned inside another document's body text.
+    labels = " ".join(f"{lead.url} {lead.title} {page.title}" for lead, page in verified_pairs)
+    labels_cf = labels.casefold()
+    hosts = [(URL(page.final_url or lead.url).host or "").lower().rstrip(".")
+             for lead, page in verified_pairs]
+
+    for raw in dict.fromkeys(official._RFC_RE.findall(query)):
+        if not re.search(rf"\brfc[\s-]?0*{int(raw)}\b", labels, re.I):
+            return False
+    for raw in dict.fromkeys(official._PEP_RE.findall(query)):
+        if not re.search(rf"\bpep[\s-]?0*{int(raw)}\b", labels, re.I):
+            return False
+    if official._PYTHON_RE.search(query):
+        for pv in dict.fromkeys(re.findall(r"\b(3\.\d{1,2}\.\d{1,2})\b", query)):
+            slug = pv.replace(".", "")
+            if not re.search(rf"(?<!\d){re.escape(pv)}(?!\d)|python-{slug}(?!\d)", labels, re.I):
+                return False
+    for owner, repo in _query_github_repos(query):
+        if f"{owner}/{repo}".casefold() not in labels_cf:
+            return False
+    for raw_dom in dict.fromkeys(_DOMAIN_TOKEN.findall(query)):
+        dom = raw_dom.lower().rstrip(".")
+        if not any(h == dom or h.endswith("." + dom) for h in hosts):
+            # Allow product-ecosystem dotted names like "Node.js" (not a real TLD host).
+            if dom.rsplit(".", 1)[-1] in {"com", "org", "net", "gov", "edu", "io", "dev", "uk", "int", "ai"}:
+                return False
+
+    # For explicit comparison / conjunction clauses, verify any named entity/product anchor
+    # appears in the verified official pages (URL, title, or visible passages).
+    if _MULTI_DOC_CUE.search(query) or re.search(r"\b(?:and|vs\.?|versus)\b", query, re.I):
+        all_text = " ".join(
+            [labels] + [p.context for _, page in verified_pairs for p in page.passages]
+        ).casefold()
+        for clause in _CLAUSE_SPLIT.split(query):
+            cleaned_clause = re.sub(r"^\s*(?:compare|comparison|contrast|between|differences?\s+between)\b", " ", clause, flags=re.I)
+            for match in _ANCHOR_ENTITY.finditer(cleaned_clause):
+                token = match.group(1)
+                low = token.casefold()
+                head = low.split(".", 1)[0]
+                if head in _GENERIC_ANCHORS or head in STOP or YEAR.fullmatch(head):
+                    continue
+                if "." not in low and len(low) < 3:
+                    continue
+                # Skip plain lowercase words; only check capitalized entities or dotted names.
+                if token[:1].islower() and "." not in token:
+                    continue
+                if not re.search(rf"(?<!\w){re.escape(low)}(?!\w)", all_text):
+                    if not (head != low and re.search(rf"(?<!\w){re.escape(head)}(?!\w)", all_text)):
+                        return False
+            for ver in release_numbers(cleaned_clause):
+                ver_text = ".".join(map(str, ver))
+                if not re.search(rf"(?<!\d){re.escape(ver_text)}(?!\d)", all_text):
+                    return False
+
+    return True
 
 
 def _catalog_local_results(query, role, max_age, catalog, leads, pages):
@@ -1750,22 +1885,23 @@ async def find(request: dict) -> dict:
                     fetch_page(session, lead, None, deadline=off_fetch_deadline)
                     for lead in off_leads
                 ))
-                today = datetime.now(timezone.utc).date()
+                eligible = rerank(query, topic, role, max_age, False, off_leads, off_pages)
+                hits = {source_key(URL(hit["url"])): hit for hit in eligible["results"]}
+                verified_pairs: list[tuple[Candidate, Page]] = []
                 for lead, page in zip(off_leads, off_pages):
                     prefetched[source_key(URL(lead.url))] = page
-                    ranked_item = rank(
-                        lead, page, topic, role, today, max_age,
-                        role_discovery=False, query=query,
-                    )
-                    if ranked_item and page is not None and not ranked_item[1]["why"].startswith(
-                        ("Title or URL match only.", "Listing only, page unverified.")
-                    ):
-                        official_sufficient = True
+                    hit = hits.get(source_key(URL(lead.url)))
+                    if hit is None and page and page.final_url:
+                        hit = hits.get(source_key(URL(page.final_url)))
+                    if page is None or page.superseded or page.replaced or not hit:
+                        continue
+                    if any(marker in hit["why"] for marker in _UNVERIFIED_WHY):
+                        continue
+                    verified_pairs.append((lead, page))
                 if catalog:
-                    eligible = rerank(query, topic, role, max_age, False, off_leads, off_pages)
-                    hits = {hit["url"]: hit for hit in eligible["results"]}
+                    cat_hits = {hit["url"]: hit for hit in eligible["results"]}
                     verified_leads = [lead for lead, page in zip(off_leads, off_pages)
-                                      if _catalog_verified(catalog[lead.url], page, hits.get(lead.url))]
+                                      if _catalog_verified(catalog[lead.url], page, cat_hits.get(lead.url))]
                     if len(verified_leads) != len(catalog):
                         recovered = _catalog_local_results(query, role, max_age, catalog, off_leads, off_pages)
                         if recovered:
@@ -1776,6 +1912,10 @@ async def find(request: dict) -> dict:
                     official_sufficient = len(off_leads) == len(catalog)
                 elif len(names) == 2:
                     official_sufficient = False
+                else:
+                    official_sufficient = _official_covers_request(
+                        query, verified_pairs, topic, role, hint
+                    )
                 if official_sufficient:
                     leads = off_leads
                     diagnostics.search_outcome(
