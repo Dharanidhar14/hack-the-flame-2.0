@@ -2713,6 +2713,7 @@ async def find(request: dict) -> dict:
         else:
             off_leads: list[Candidate] = []
             off_used: list[str] = []
+            db_index_names: dict[str,str] = {}
             if (os.environ.get("TRUSTSEARCH_PATCH_RELEASES","0")=="1" and not hint
                     and "source" not in request and "account" not in request
                     and not tavily.query_looks_private(query)):
@@ -2893,7 +2894,9 @@ async def find(request: dict) -> dict:
                                 rows=await asyncio.wait_for(asyncio.to_thread(db_catalog.parse,brand,raw),
                                     timeout=max(.1,off_deadline-time.monotonic()))
                                 db_catalog.remember(brand,rows)
-                        off_leads=[Candidate(url,title) for url,title,_ in db_catalog.select(query,rows)]
+                        selected_db=db_catalog.select(query,rows)
+                        off_leads=[Candidate(url,title) for url,title,_ in selected_db]
+                        db_index_names={url:term for url,_,term in selected_db}
                         if off_leads:off_used=["db_catalog"]
                     except (TimeoutError,aiohttp.ClientError,_AccessDeniedError,OSError,ValueError,LookupError):
                         pass
@@ -2935,6 +2938,30 @@ async def find(request: dict) -> dict:
                                 return {"results":[{"url":lead.url,"title":title[:150],
                                     "date":page.published.isoformat() if page.published else None,
                                     "trust":source_trust(URL(lead.url),title,True),"why":lead.title+" - "+body}]}
+                if (os.environ.get("TRUSTSEARCH_EXACT_FUNCTION_ROW","0")=="1"
+                        and off_used==["db_catalog"] and len(off_leads)==1 and not role and not max_age
+                        and "source" not in request and "account" not in request):
+                    lead,page=off_leads[0],off_pages[0]
+                    remaining=min(2.5,deadline-time.monotonic()-1.0)
+                    if (page and page.proof_html and page.final_url==lead.url and not page.truncated
+                            and not page.replaced and not page.superseded and remaining>.3):
+                        import function_rows
+                        try:
+                            proof=await asyncio.wait_for(asyncio.to_thread(function_rows.index_proof,
+                                lead.url,page.proof_html,query,db_index_names.get(lead.url)),timeout=remaining)
+                        except (TimeoutError,ValueError,TypeError):
+                            proof=None
+                        if proof:
+                            import extract
+                            doc,body=proof
+                            title=page.title or lead.title
+                            if not (_has_injection(title) or INSTRUCTION.search(title) or INSTRUCTION.search(body)):
+                                extract._cache_put((lead.url,extract._auth_fingerprint(None)),doc)
+                                diagnostics.search_outcome(reason="ok",official_hits=1,official_sources=1)
+                                diagnostics.retrieval(1,1,1)
+                                return {"results":[{"url":lead.url,"title":title[:150],
+                                    "date":page.published.isoformat() if page.published else None,
+                                    "trust":source_trust(URL(lead.url),title,True),"why":body}]}
                 eligible = rerank(query, topic, role, max_age, False, off_leads, off_pages)
                 hits = {source_key(URL(hit["url"])): hit for hit in eligible["results"]}
                 verified_pairs: list[tuple[Candidate, Page]] = []
