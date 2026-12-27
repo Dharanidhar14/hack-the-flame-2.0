@@ -2811,6 +2811,30 @@ async def find(request: dict) -> dict:
                     for lead, page in zip(off_leads, off_pages):
                         if page:
                             _mark_release(lead, page)
+                if (os.environ.get("TRUSTSEARCH_EXACT_INVENTORY_PROOF","0")=="1"
+                        and off_used==["python_current_catalog"] and len(off_leads)==1
+                        and not role and not max_age and "source" not in request and "account" not in request):
+                    lead,page=off_leads[0],off_pages[0]
+                    remaining=min(2.4,deadline-time.monotonic()-1.0)
+                    if (page and page.proof_html and page.final_url==lead.url and not page.truncated
+                            and not page.replaced and not page.superseded and remaining>.3):
+                        try:
+                            proof=await asyncio.wait_for(asyncio.to_thread(
+                                python_current_catalog.verified_first_definition,
+                                lead.url,lead.title,page.proof_html,query),timeout=remaining)
+                        except TimeoutError:
+                            proof=None
+                        if proof:
+                            import extract
+                            doc,body=proof
+                            title=page.title or lead.title
+                            if not (_has_injection(title) or INSTRUCTION.search(title) or INSTRUCTION.search(body)):
+                                extract._cache_put((lead.url,extract._auth_fingerprint(None)),doc)
+                                diagnostics.search_outcome(reason="ok",official_hits=1,official_sources=1)
+                                diagnostics.retrieval(1,1,1)
+                                return {"results":[{"url":lead.url,"title":title[:150],
+                                    "date":page.published.isoformat() if page.published else None,
+                                    "trust":source_trust(URL(lead.url),title,True),"why":lead.title+" - "+body}]}
                 eligible = rerank(query, topic, role, max_age, False, off_leads, off_pages)
                 hits = {source_key(URL(hit["url"])): hit for hit in eligible["results"]}
                 verified_pairs: list[tuple[Candidate, Page]] = []

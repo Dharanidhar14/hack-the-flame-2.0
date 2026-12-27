@@ -164,3 +164,59 @@ def exact_class_slice(doc,query,ranked,has_injection):
             return None
         choices.append(e)
     return choices[0] if len(choices)==1 else None
+
+
+def verified_first_definition(url, symbol, html, query):
+    """Return first-open source proof only for an exact named inventory object.
+
+    The index is a lead; the sanitized document and its actual selected
+    signature must independently establish the object and question evidence.
+    """
+    from urllib.parse import urlsplit
+    import extract
+    import shared_pipeline
+    p=urlsplit(url)
+    if (p.scheme!="https" or p.netloc!="docs.python.org" or p.query or p.fragment
+            or not re.fullmatch(r"/3/library/[a-zA-Z0-9_.-]+\.html",p.path)
+            or not re.fullmatch(r"[A-Za-z_]\w*(?:\.[A-Za-z_]\w*){1,5}",symbol)):
+        return None
+    if _SKIP.search(query) or _OTHER_LANGUAGE.search(query):
+        return None
+    # Require an explicit qualified spelling, including an exact Class.method
+    # reference. The inventory has already disambiguated the owning module.
+    aliases={symbol,".".join(symbol.split(".")[-2:])}
+    if not any(re.search(r"(?<![\w.])"+re.escape(alias)+r"(?![\w.])",query) for alias in aliases):
+        return None
+    proof=shared_pipeline.verify(url,html,query)
+    if not proof:return None
+    matches=[s for s in proof.doc.slices if s.slice_id==proof.slice_id and s.anchor==symbol]
+    if len(matches)!=1:return None
+    item=matches[0]
+    if (item.kind!="section" or item.tokens>1200
+            or extract._has_injection(item.content)
+            or any(w.get("code") in {"injection","partial","outdated"} for w in item.warnings)):
+        return None
+    subject=set(extract._terms(query))-set(extract._terms(symbol))-{"python","what","does","happen","when","how","which","explain","tell","meaning","function","method","object"}
+    body="\n".join(x for x in item.content.splitlines() if not x.startswith("#"))
+    covered=subject&set(extract._terms(body))
+    if subject and len(covered)<min(2,len(subject)):return None
+    if not subject and not re.search(r"\b(?:what|meaning|define|describe|explain)\b",query,re.I):return None
+    # Exact non-subject code identifiers distinguish the requested fact
+    # from a nearby but different exception or parameter.
+    specific=set(extract._terms(" ".join(re.findall(r"\b(?:[A-Za-z]+[a-z][A-Z][A-Za-z0-9]*|[A-Za-z][A-Za-z0-9]*_[A-Za-z0-9_]+)\b",query))))-set(extract._terms(symbol))
+    choices=[]
+    for line in body.splitlines():
+        if not line or line.startswith(("http","[","```")):continue
+        for sentence in extract._split_sentences_quote_aware(line):
+            sentence=sentence.strip()
+            if not 24<=len(sentence)<=245 or sentence.endswith("?") or extract._has_injection(sentence):continue
+            terms=set(extract._terms(sentence))
+            hits=terms&subject
+            if subject and not hits:continue
+            choices.append((len(terms&specific),len(hits),-len(sentence),sentence))
+    if not choices:return None
+    best=max(choices)
+    # A different exception/parameter is never a substitute. Fallback to
+    # ordinary discovery if this exact identifier cannot be quoted safely.
+    if specific and best[0]==0:return None
+    return proof.doc,best[3]
