@@ -898,7 +898,8 @@ def public_rows(query: str, window: int) -> list[dict]:
             continue
         overlap = max((len(terms & words(f"{r.get('title', '')} {r.get('body', '')}"))
                        for r in rows), default=0)
-        if overlap >= min(2, len(terms)):
+        needed = min(3, len(terms)) if len(terms) >= 5 else min(2, len(terms))
+        if overlap >= needed:
             return rows + weak
         if overlap:
             weak.extend(rows)
@@ -977,10 +978,35 @@ STOP = set("a an the of and or for on to is it this that are at from as by in ho
            "does do was were has have can should would will who where when why with my i we "
            "about give me find latest current most recent new".split())
 # Only send fixed topic hints to public providers. A role can include private context.
+_ALLOWED_PUBLIC_HINTS = frozenset({"pricing", "limits", "isolation"})
+_TAVILY_ROLE_HINTS = {
+    "pricing billing": "pricing",
+    "API limits": "limits",
+    "security isolation": "isolation",
+}
+_HINT_EVIDENCE_TERMS = {
+    "pricing": frozenset({
+        "pricing", "price", "prices", "cost", "costs", "fee", "fees", "billing",
+        "bill", "billed", "rate", "rates", "charge", "charges", "budget", "tier",
+        "tiers", "plan", "plans", "free", "enterprise", "seat", "credit",
+    }),
+    "limits": frozenset({
+        "limit", "limits", "quota", "quotas", "rate", "timeout", "timeouts",
+        "max", "maximum", "memory", "cpu", "concurrency", "concurrent",
+        "throughput", "size", "payload", "latency", "api", "sdk", "runtime",
+        "performance", "throttle", "throttling",
+    }),
+    "isolation": frozenset({
+        "isolation", "isolate", "isolated", "sandbox", "sandboxed", "security",
+        "encryption", "encrypted", "vulnerability", "vulnerabilities", "patch",
+        "audit", "privacy", "risk", "tenant", "tenants", "boundary", "permission",
+        "permissions", "rbac", "compliance", "authentication", "authorization",
+    }),
+}
 ROLE_TERMS = {
-    "finance financial accounting procurement": ("pricing billing", "price prices cost costs fee rate charge budget"),
-    "engineering engineer developer technical": ("API limits", "memory cpu quota performance runtime sdk implementation"),
-    "security compliance auditor": ("security isolation", "encryption vulnerability vulnerabilities patch audit privacy risk"),
+    "finance financial accounting procurement": ("pricing billing", "pricing billing price prices cost costs fee fees rate charge budget tier plan"),
+    "engineering engineer developer technical": ("API limits", "limits limit quota quotas rate timeout memory cpu concurrency throughput max maximum payload performance runtime api sdk implementation"),
+    "security compliance auditor": ("security isolation", "isolation isolate sandbox security encryption vulnerability vulnerabilities patch audit privacy risk tenant boundary permission rbac compliance"),
     "sales marketing": ("", "customer conversion revenue leads adoption"),
     "legal lawyer counsel": ("", "law statute court regulation opinion ruling"),
 }
@@ -1077,17 +1103,160 @@ def _merge_candidates(pools: list[list[Candidate]]) -> list[Candidate]:
     return list(found.values())
 
 
-def _is_weak_discovery(query: str, leads: list[Candidate]) -> bool:
+def _safe_public_hint(hint: str) -> str:
+    raw = (hint or "").strip()
+    mapped = _TAVILY_ROLE_HINTS.get(raw, raw.casefold())
+    return mapped if mapped in _ALLOWED_PUBLIC_HINTS else ""
+
+
+def _hint_terms(hint: str) -> frozenset[str]:
+    safe = _safe_public_hint(hint)
+    return _HINT_EVIDENCE_TERMS.get(safe, frozenset())
+
+
+def _has_non_year_number(text: str) -> bool:
+    stripped = YEAR.sub(" ", text)
+    return bool(re.search(r"\d", stripped))
+
+
+def _extract_coverage_clauses(query: str) -> list[tuple[str, set[str]]]:
+    """Identify independent clauses or entities in compound/multi-entity queries."""
+    cleaned = re.sub(
+        r"^\s*(?:compare|comparison(?:\s+of)?|contrast|differences?\s+between|between)\s+",
+        "",
+        query.strip(),
+        flags=re.I,
+    )
+    raw_parts = [p.strip(" ,;?.:") for p in re.split(r"\s+(?:and|vs\.?|versus)\s+|;\s*|,\s+", cleaned, flags=re.I)]
+    raw_parts = [p for p in raw_parts if p and topic_words(p)]
+    clauses: list[tuple[str, set[str]]] = []
+    if len(raw_parts) >= 2:
+        # Collect shared trailing/leading non-entity cue words only to enrich tiny single-entity clauses.
+        entity_parts = []
+        for part in raw_parts:
+            pt = topic_words(part)
+            ents = subject_phrases(part)
+            if ents or len(pt) >= 2:
+                entity_parts.append((part, pt, ents))
+        if len(entity_parts) >= 2:
+            # Find shared topic nouns outside entity names so "Award of X and Y" searches "Y award".
+            all_ent_words = set()
+            for _, _, ents in entity_parts:
+                for e in ents:
+                    all_ent_words.update(topic_words(e))
+            shared_ctx = [
+                w for w in re.findall(r"[A-Za-z][A-Za-z0-9_-]*", cleaned)
+                if w.casefold() not in STOP
+                and w.casefold() not in all_ent_words
+                and len(w) >= 4
+                and not w[:1].isupper()
+            ]
+            ctx_tail = " ".join(dict.fromkeys(w.casefold() for w in shared_ctx[:2]))
+            for part, pt, ents in entity_parts[:4]:
+                # Keep clause focused and bounded (max 8 tokens).
+                q_toks = re.findall(r"[A-Za-z0-9][A-Za-z0-9._-]*", part)[:8]
+                clause_q = " ".join(q_toks)
+                if ents and len(pt) <= len(topic_words(ents[0])) and ctx_tail:
+                    clause_q = f"{clause_q} {ctx_tail}"
+                key_terms = set(topic_words(clause_q))
+                if key_terms:
+                    clauses.append((clause_q, key_terms))
+            if len(clauses) >= 2:
+                return clauses
+    # Fallback: multiple distinct capitalized entity phrases even without conjunction words.
+    ents = subject_phrases(query)
+    if len(ents) >= 2:
+        shared = " ".join(
+            tok for tok in re.findall(r"[A-Za-z0-9][A-Za-z0-9._-]*", query)
+            if tok.casefold() not in STOP
+            and not any(tok.casefold() in e for e in ents)
+            and len(tok) >= 4
+        )[:60].strip()
+        for ent in ents[:4]:
+            cq = f"{ent} {shared}".strip() if shared else ent
+            clauses.append((cq, topic_words(ent) | (topic_words(shared) if shared else set())))
+    return clauses
+
+
+def _lead_text(c: Candidate) -> str:
+    url = URL(c.url)
+    return f"{c.title} {c.summary} {url.host} {unquote(url.path).replace('_', ' ')}"
+
+
+def _lead_matches_clause(c: Candidate, clause_q: str, clause_terms: set[str]) -> bool:
+    txt = _lead_text(c)
+    lt = topic_words(txt)
+    ents = subject_phrases(clause_q)
+    if ents:
+        ent_ok = any(re.search(r"(?<!\w)" + re.escape(e) + r"(?!\w)", txt, re.I) for e in ents)
+        if not ent_ok:
+            return False
+    needed = min(2, len(clause_terms)) if len(clause_terms) >= 2 else 1
+    return len(clause_terms & lt) >= needed
+
+
+def _uncovered_clause_query(
+    query: str,
+    leads: list[Candidate],
+    hint: str = "",
+    *,
+    hint_used: bool = False,
+) -> str:
+    """Return one bounded complementary search string for an uncovered role, entity, or clause."""
+    safe_hint = _safe_public_hint(hint)
+    q_norm = " ".join(query.casefold().split())
+    if safe_hint and leads:
+        ht = _hint_terms(safe_hint)
+        if ht and not any(ht & topic_words(_lead_text(c)) for c in leads):
+            # If the hinted primary call missed or drifted, fall back to the original query.
+            if hint_used:
+                return query
+            if not words(safe_hint) <= words(query):
+                return f"{query} {safe_hint}"
+    clauses = _extract_coverage_clauses(query)
+    if len(clauses) >= 2 and leads:
+        for clause_q, clause_terms in clauses:
+            if not _lead_matches_clause(leads[0], clause_q, clause_terms) and not any(
+                _lead_matches_clause(c, clause_q, clause_terms) for c in leads
+            ):
+                cq_norm = " ".join(clause_q.casefold().split())
+                if cq_norm and cq_norm != q_norm:
+                    return clause_q
+    if _is_weak_discovery(query, leads, hint=safe_hint):
+        if hint_used and safe_hint:
+            return query
+        alt_q = relaxed_query(query, {q_norm})
+        if alt_q:
+            return alt_q
+        if safe_hint and not words(safe_hint) <= words(query):
+            return f"{query} {safe_hint}"
+    return ""
+
+
+def _is_weak_discovery(query: str, leads: list[Candidate], *, hint: str = "") -> bool:
     if len(leads) < 2:
         return True
     terms = topic_words(query)
     if not terms:
         return False
-    best_overlap = max(
-        (len(terms & topic_words(f"{c.title} {c.summary} {URL(c.url).host} {URL(c.url).path}")) for c in leads),
-        default=0,
-    )
-    return best_overlap < min(2, len(terms))
+    lead_texts = [_lead_text(c) for c in leads]
+    best_overlap = max((len(terms & topic_words(t)) for t in lead_texts), default=0)
+    needed = min(3, len(terms)) if len(terms) >= 5 else min(2, len(terms))
+    if best_overlap < needed:
+        return True
+    # Role-aware discovery is insufficient if zero leads mention any term for the requested role.
+    safe_hint = _safe_public_hint(hint)
+    if safe_hint:
+        ht = _hint_terms(safe_hint)
+        if ht and not any(ht & topic_words(t) for t in lead_texts):
+            return True
+    # Multi-entity / compound queries are insufficient if any requested clause/entity has zero leads.
+    clauses = _extract_coverage_clauses(query)
+    if len(clauses) >= 2:
+        for clause_q, clause_terms in clauses:
+            if not any(_lead_matches_clause(c, clause_q, clause_terms) for c in leads):
+                return True
+    return False
 
 
 def _record_diag(
@@ -1235,12 +1404,15 @@ async def discover_public(
 
     # 1. Optional Tavily primary discovery (explicit opt-in + API key + credit guard + public-only).
     tavily_leads: list[Candidate] = []
+    safe_hint = _safe_public_hint(hint)
     if session is not None and tavily.is_enabled():
         tav_deadline = min(disc_deadline, time.monotonic() + 4.5)
+        hint_used_on_primary = bool(safe_hint and not words(safe_hint) <= words(query))
+        primary_q = f"{query} {safe_hint}" if hint_used_on_primary else query
         tavily_attempted += 1
         t_resp = await tavily.search(
             session,
-            query,
+            primary_q,
             deadline=tav_deadline,
             user_agent=_search_user_agent(),
             as_date_fn=as_date,
@@ -1259,18 +1431,19 @@ async def discover_public(
         elif t_resp.reason not in {"disabled", "privacy_skip"}:
             errors.append(t_resp.reason)
 
-        # Bounded Apollo-style single alternative decomposition via Tavily only if initial results are weak.
+        # Coverage-driven single bounded complementary search (always basic, 1 credit)
+        # for uncovered role, entity, clause, or weak initial results (or original query fallback).
         remaining_tav = disc_deadline - time.monotonic()
         if (
-            _is_weak_discovery(query, tavily_leads)
+            _is_weak_discovery(query, tavily_leads, hint=safe_hint)
             and remaining_tav >= MIN_FALLBACK_SECONDS
             and t_resp.reason in {"ok", "empty"}
             and tavily.credits_remaining() >= 1
         ):
-            alt_q = relaxed_query(query, {" ".join(query.casefold().split())})
-            if not alt_q and hint and not words(hint) <= words(query):
-                alt_q = f"{query} {hint}"
-            if alt_q:
+            alt_q = _uncovered_clause_query(
+                query, tavily_leads, hint=safe_hint, hint_used=hint_used_on_primary
+            )
+            if alt_q and " ".join(alt_q.casefold().split()) != " ".join(primary_q.casefold().split()):
                 fallback_used = True
                 tavily_attempted += 1
                 t_resp2 = await tavily.search(
@@ -1287,8 +1460,8 @@ async def discover_public(
                         weighted_pools.append((RRF_WEIGHTS["decomposition"], alt_leads))
                         tavily_leads = rrf_fuse(weighted_pools)
 
-    # Return early if Tavily produced strong candidates without stalling on DDGS.
-    if tavily_leads and not _is_weak_discovery(query, tavily_leads):
+    # Return early only when Tavily covers the query's terms, role, and clauses without stalling on DDGS.
+    if tavily_leads and not _is_weak_discovery(query, tavily_leads, hint=safe_hint):
         rrf_used = len(weighted_pools) > 1
         fused = rrf_fuse(weighted_pools) if rrf_used else _merge_candidates([tavily_leads])
         _record_diag(
@@ -1305,7 +1478,7 @@ async def discover_public(
         )
         return fused
 
-    # 2. Preserve DDGS fallback when Tavily is disabled, fails, or returns weak/empty candidates.
+    # 2. Preserve DDGS fallback when Tavily is disabled, fails, or returns weak/empty/incomplete candidates.
     remaining_ddgs = disc_deadline - time.monotonic()
     if remaining_ddgs >= 0.5:
         queries = [query]
@@ -1322,18 +1495,27 @@ async def discover_public(
         saw_empty = saw_empty or ddgs_empty
         leads_so_far = rrf_fuse(weighted_pools) if len(weighted_pools) > 1 else _merge_candidates(pools)
 
-        # At most one compact relaxed fallback when initial discovery is weak and sufficient time remains.
+        # At most one compact complementary/relaxed fallback when initial discovery is weak/incomplete.
         remaining = disc_deadline - time.monotonic()
         all_cooled_down = report.attempted == 0 and report.cooldown_skips > 0 and not ddgs_empty and not pools
         if (
             not fallback_used
-            and _is_weak_discovery(query, leads_so_far)
+            and _is_weak_discovery(query, leads_so_far, hint=safe_hint)
             and remaining >= MIN_FALLBACK_SECONDS
             and not all_cooled_down
             and "overloaded" not in ddgs_errors
             and "rate_limited" not in ddgs_errors
         ):
-            alt = relaxed_query(query, seen_queries)
+            alt = _uncovered_clause_query(
+                query,
+                leads_so_far,
+                hint=safe_hint,
+                hint_used=bool(safe_hint and eff_hint and not words(eff_hint) <= words(query)),
+            )
+            if alt and " ".join(alt.casefold().split()) in seen_queries:
+                alt = ""
+            if not alt:
+                alt = relaxed_query(query, seen_queries)
             if alt:
                 fallback_used = True
                 fb_pools, fb_errors, fb_empty = await _run_query_batch([alt], disc_deadline, report)
@@ -1433,11 +1615,34 @@ def _exact_host_match(url: URL, query: str) -> bool:
     return False
 
 
+def subject_phrases(query: str) -> list[str]:
+    """Extract up to 4 distinct quoted or capitalized entity phrases from a query."""
+    found: list[str] = []
+    seen: set[str] = set()
+    for m in re.finditer(r'["“]([^"”]{1,100})["”]', query):
+        val = " ".join(m.group(1).casefold().split())
+        if val and val not in seen:
+            seen.add(val)
+            found.append(val)
+    for name in re.findall(r"\b[A-Z][\w-]*(?:\s+[A-Z][\w-]*)*", query):
+        parts = [
+            part for part in name.casefold().split()
+            if part not in STOP and not YEAR.fullmatch(part) and not VERSION.fullmatch(part)
+            and part not in _GENERIC_ANCHORS
+        ]
+        val = " ".join(parts)
+        if val and val not in seen:
+            seen.add(val)
+            found.append(val)
+        if len(found) >= 4:
+            break
+    return found
+
+
 def subject_phrase(query: str) -> str:
-    quoted = re.search(r'["“]([^"”]{1,100})["”]', query)
-    if quoted:
-        return quoted[1].casefold()
-    # A capitalized name can occur after a question word. Match whole words.
+    phrases = subject_phrases(query)
+    if phrases:
+        return phrases[0]
     names = re.findall(r"\b[A-Z][\w-]*(?:\s+[A-Z][\w-]*)*", query)
     for name in names:
         parts = [part for part in name.casefold().split()
@@ -1464,13 +1669,28 @@ class Topic:
         self.terms = topic_words(query)
         self.years = set(YEAR.findall(query))
         self.versions = release_numbers(query)
-        phrase = subject_phrase(query)
+        phrases = subject_phrases(query)
+        phrase = phrases[0] if phrases else subject_phrase(query)
         self.brand = re.sub(r"[\s-]+", "", phrase)
+        self.brands = {re.sub(r"[\s-]+", "", p) for p in phrases} if phrases else ({self.brand} if self.brand else set())
         self.entity = re.compile(r"(?<!\w)" + re.escape(phrase) + r"(?!\w)", re.I) if phrase else None
+        self.entities = [
+            re.compile(r"(?<!\w)" + re.escape(p) + r"(?!\w)", re.I)
+            for p in phrases
+        ]
+
+    def matched_entities(self, text: str) -> set[int]:
+        if not self.entities:
+            return set()
+        return {i for i, pat in enumerate(self.entities) if pat.search(text)}
 
     def match(self, text: str) -> float:
         score = 0.0
-        if self.entity and self.entity.search(text):
+        if self.entities:
+            hits = len(self.matched_entities(text))
+            if hits:
+                score += 1.6 if hits == 1 else 1.6 + 0.85 * (hits - 1)
+        elif self.entity and self.entity.search(text):
             score += 1.6
         if self.years:
             years = set(YEAR.findall(text))
@@ -1485,8 +1705,8 @@ class Topic:
 
 def host_match(url: URL, topic: Topic) -> bool:
     labels = set(url.host.split(".")[:-1]) - {"www", "docs", "support", "blog", "developer", "api"}
-    if topic.brand:
-        return any(label.replace("-", "") == topic.brand for label in labels)
+    if topic.brands:
+        return any(label.replace("-", "") in topic.brands for label in labels)
     return bool(labels & topic.terms)
 
 
@@ -1585,6 +1805,7 @@ def rank(candidate: Candidate, page: Page | None, topic: Topic, role: set[str],
     best_score = float("-inf")
     best_terms = set()
     covered = set()
+    page_has_role_evidence = False
     for passage in page.passages if page else ():
         text = passage.text
         if text.endswith("?"):
@@ -1594,13 +1815,18 @@ def rank(candidate: Candidate, page: Page | None, topic: Topic, role: set[str],
         matched = terms & local
         role_hits = len(role & local)
         numeric = bool(re.search(r"\d", text))
+        non_year_num = _has_non_year_number(text)
         if not matched and not (role_hits and terms <= context):
             continue
         if len(tokens) < 3 and not (numeric or passage.columns or role_hits):
             continue
         covered.update(matched)
+        if role_hits and (matched or terms <= context):
+            page_has_role_evidence = True
         score = (len(matched) + 0.5 * len(terms & tokens)
-                 + 0.65 * min(3, role_hits) + 0.65 * numeric
+                 + 0.75 * min(3, role_hits)
+                 + 0.65 * non_year_num
+                 + 0.15 * (numeric and not non_year_num)
                  + topic.match(passage.context)
                  - min(len(text), 228) / 1000)
         if score > best_score:
@@ -1610,7 +1836,14 @@ def rank(candidate: Candidate, page: Page | None, topic: Topic, role: set[str],
     if coverage < 0.25:
         return None
     support = len(terms & best_terms) / len(terms)
-    if support < 0.3 and not (role & best_terms or terms <= context | best_terms):
+    # Keep a decisive holding/rule sentence when the document's own title/URL already
+    # establishes the citation/entity and the passage contributes >= 2 substantive terms.
+    title_grounded_evidence = (
+        best is not None
+        and len(terms & context) / len(terms) >= 0.4
+        and len((terms - context) & best_terms) >= 2
+    )
+    if support < 0.3 and not (role & best_terms or terms <= context | best_terms or title_grounded_evidence):
         best = None
         support = 0
     if not best and len(terms & context) / len(terms) < 0.25:
@@ -1622,19 +1855,32 @@ def rank(candidate: Candidate, page: Page | None, topic: Topic, role: set[str],
     if primary:
         trust = min(1.0, round(trust + 0.2, 2))
     evidence = best.context if best else ""
+    passage_role_hits = len(role & best_terms) if best else 0
+    title_only_role_hits = len(role & (context - best_terms)) if role else 0
+    num_bonus = 0.0
+    if best:
+        if _has_non_year_number(best.text):
+            num_bonus = 0.9
+        elif re.search(r"\d", best.text):
+            num_bonus = 0.2
+        if role and not passage_role_hits:
+            num_bonus *= 0.25
     score = 3 * coverage + support + 2 * trust + 0.8 * bool(best)
     score += 0.85 * primary + 0.6 * len(covered) / len(terms)
     score += topic.match(label + " " + evidence)
-    score += 1.1 * bool(best and re.search(r"\d", best.text))
-    score += 0.65 * min(3, len(role & (context | best_terms)))
-    if role_discovery and best and role & best_terms:
+    score += num_bonus
+    # Reward verified page-passage role evidence much more strongly than bare title/URL tags.
+    score += 1.0 * min(3, passage_role_hits) + 0.25 * min(2, title_only_role_hits)
+    if role_discovery and passage_role_hits:
         score += 0.6
+    if role and page and not page_has_role_evidence:
+        score *= 0.85
     if query:
         if _exact_host_match(url, query):
             score += 1.0
         elif _explicit_host_match(url, query):
             score += 0.35
-    if _is_link_hub(url, title, page, has_evidence=bool(best and re.search(r"\d", best.text))):
+    if _is_link_hub(url, title, page, has_evidence=bool(best and _has_non_year_number(best.text))):
         score -= 1.2
     if age is not None:
         recency = 0.9 / (1 + age / 365)
@@ -1748,9 +1994,36 @@ def order_results(query: str, topic: Topic, ranked: list[tuple[float, dict, Page
         results.append(((not stale, historical_release, score), hit, target))
     results.sort(key=lambda pair: pair[0], reverse=True)
     unique = {}
-    for _, hit, target in results:
-        unique.setdefault(source_key(URL(target)), hit)
-    return list(unique.values())[:10]
+    for pair in results:
+        _, hit, target = pair
+        key = source_key(URL(target))
+        if key not in unique:
+            unique[key] = pair
+    ordered = list(unique.values())
+    # For multi-entity queries, prevent duplicate/secondary pages for one entity from
+    # crowding a verified source for another requested entity out of top-3.
+    if len(topic.entities) >= 2 and len(ordered) >= 4:
+        selected = [ordered[0]]
+        covered_ents = set(topic.matched_entities(f"{ordered[0][1]['title']} {ordered[0][1]['why']}"))
+        top_score = ordered[0][0][2]
+        remaining_items = ordered[1:]
+        while len(selected) < 3 and remaining_items and len(covered_ents) < len(topic.entities):
+            pick_idx = None
+            for idx, item in enumerate(remaining_items):
+                if item[0][0] != ordered[0][0][0] or item[0][2] < top_score * 0.55:
+                    continue
+                if any(m in item[1]["why"] for m in _UNVERIFIED_WHY):
+                    continue
+                ents = topic.matched_entities(f"{item[1]['title']} {item[1]['why']}")
+                if ents - covered_ents:
+                    pick_idx = idx
+                    covered_ents.update(ents)
+                    break
+            if pick_idx is None:
+                break
+            selected.append(remaining_items.pop(pick_idx))
+        ordered = selected + remaining_items
+    return [hit for _, hit, _ in ordered[:10]]
 
 
 _ORIG_DOWNLOAD = download
@@ -2139,7 +2412,33 @@ async def find(request: dict) -> dict:
 
         leads.sort(key=lambda item: priority(item, topic, role, query), reverse=True)
         candidate_count = len(leads)
-        leads = leads[:14]
+        clauses = _extract_coverage_clauses(query)
+        if len(clauses) >= 2 and len(leads) > 14:
+            # Reserve up to 3 top candidates per uncovered clause before truncating to 14 fetches.
+            kept: list[Candidate] = []
+            seen_keys: set[URL] = set()
+            for clause_q, clause_terms in clauses:
+                hits_c = 0
+                for lead in leads:
+                    k = source_key(URL(lead.url))
+                    if k in seen_keys:
+                        continue
+                    if _lead_matches_clause(lead, clause_q, clause_terms):
+                        seen_keys.add(k)
+                        kept.append(lead)
+                        hits_c += 1
+                        if hits_c >= 3 or len(kept) >= 14:
+                            break
+            for lead in leads:
+                if len(kept) >= 14:
+                    break
+                k = source_key(URL(lead.url))
+                if k not in seen_keys:
+                    seen_keys.add(k)
+                    kept.append(lead)
+            leads = kept
+        else:
+            leads = leads[:14]
         page_deadline = max(time.monotonic() + 0.5, deadline - 1.5)
         to_fetch = []
         fetch_indices = []
