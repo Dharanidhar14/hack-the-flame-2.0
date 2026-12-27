@@ -3427,6 +3427,8 @@ def extract_document_from_html(
                 pairs: list[str] = []
                 cur_dt = ""
                 cur_anchor = ""
+                option_aliases=[]
+                previous_dt=False
                 children = child.find_all(["dt", "dd"], recursive=False)
                 # Explicit definition anchors are document structure, not guessed
                 # topic boundaries. Keep unanchored glossaries and user replies
@@ -3445,8 +3447,24 @@ def extract_document_from_html(
                             doc_warnings.append(make_warning("injection", "Quarantined directive text in definition label."))
                         else:
                             cur_dt = raw_dt
+                        if os.environ.get("TRUSTSEARCH_EXACT_DEFINITIONS","0")=="1" and structured:
+                            import exact_definitions
+                            # Consecutive source-owned dt labels share the
+                            # same dd. Preserve exact short/long command flags
+                            # without altering ordinary Sphinx overloads.
+                            if exact_definitions.option_label(cur_dt):
+                                if not previous_dt:
+                                    option_aliases=[]
+                                option_aliases.append(cur_dt)
+                                if len(option_aliases)<=4 and len(" / ".join(option_aliases))<=180:
+                                    cur_dt=" / ".join(option_aliases)
+                            else:
+                                option_aliases=[]
+                        previous_dt=True
                         cur_anchor = _safe_anchor(str(sub.get("id") or ""), in_user=in_user)
                     else:
+                        previous_dt=False
+                        option_aliases=[]
                         has_nested_structure = structured and (
                             any(dt.get("id") for dt in sub.find_all("dt"))
                             or sub.find("table") is not None
@@ -4817,6 +4835,23 @@ def select_source_evidence(doc, query, *, allow_plan=True):
     """
     ranked = _evidence(doc.slices + _focused_table_slices(doc, query), query)
     selected = _select_evidence(_prefer_focused(ranked, doc), query)
+    if allow_plan and os.environ.get("TRUSTSEARCH_EXACT_DEFINITIONS","0")=="1":
+        import exact_definitions
+        exact=exact_definitions.option(doc,query,ranked,_split_sentences_quote_aware,_has_injection)
+        if exact:
+            e,compact=exact
+            if compact:
+                pid,(title,content,inherited)=compact
+                item=SliceData(pid,"section",title,content,estimate_tokens(content),warnings=inherited)
+                first=_Evidence(item,set(_terms(content)),set(),"",score=e.score)
+                return ranked,[first]+[x for x in selected if x.item.slice_id!=e.item.slice_id]
+            return ranked,[e]+[x for x in selected if x.item.slice_id!=e.item.slice_id]
+        pair=exact_definitions.directive_pair(doc,query,ranked,_split_sentences_quote_aware,_has_injection)
+        if pair:
+            es,(pid,(title,content,inherited))=pair
+            item=SliceData(pid,"section",title,content,estimate_tokens(content),warnings=inherited)
+            first=_Evidence(item,set(_terms(content)),set(),"",score=max(x.score for x in es))
+            return ranked,[first]+[x for x in selected if x.item.slice_id not in {e.item.slice_id for e in es}]
     if allow_plan and os.environ.get("TRUSTSEARCH_WIKI_DISCOVERY","0")=="1":
         import wiki_evidence
         wiki=wiki_evidence.choose(doc,query,ranked,selected,_split_sentences_quote_aware,_has_injection)

@@ -12,6 +12,7 @@ from hashlib import blake2s
 from collections import Counter
 from math import log1p
 import re
+import os
 
 PREFIX = 'ep1:'
 MAX_PLAN_CHARS = 2400
@@ -71,6 +72,13 @@ def _units(text: str, splitter) -> list[tuple[int,int]]:
         if not value.strip():continue
         # Keep lists and quote-marked lines whole.
         chunks=[value.strip()] if value.lstrip().startswith(('-', '*', '>', '|')) else splitter(value)
+        if (os.environ.get("TRUSTSEARCH_EXACT_DEFINITIONS","0")=="1"
+                and re.search(r"\b(?:OPTIONS|Flags)\b",text[:_heading_offset(text)],re.I)):
+            # HTML man pages sometimes flatten consecutive preformatted
+            # option definitions into one sentence unit. Restore exact
+            # boundaries at an option label following sentence punctuation.
+            chunks=[piece for chunk in chunks for piece in
+                    re.split(r"(?<=[.!?])\s+(?=-{1,2}[A-Za-z0-9])",chunk)]
         at=0
         for s in chunks:
             p=value.find(s,at)
