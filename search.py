@@ -361,6 +361,7 @@ class Page:
     published_month: date | None = None
     resolved_release: tuple[str, date] | None = None
     role_links: list[Candidate] = field(default_factory=list)
+    clause_links: dict[int, Candidate] = field(default_factory=dict)
 
 
 def public_socket(address):
@@ -1536,6 +1537,133 @@ def _page_has_substantive_role_evidence(page: Page | None, role: set[str], topic
     return False
 
 
+_NON_CANONICAL_LINK_RE = re.compile(
+    r"(?:[?&](?:action|oldid|diff|printable|redlink|search)=|/(?:Special|Talk|User|Template|Category|File|Help|Wikipedia):|/search/?$|/login/?$)",
+    re.I,
+)
+_COMP_ASSET_EXT_RE = re.compile(r"\.(?:png|jpe?g|gif|svg|webp|ico|css|js|json|xml|zip|gz|pdf|woff2?)(?:$|\?)", re.I)
+
+
+def _comparison_clause_specs(query: str) -> list[tuple[str, set[str], set[str]]]:
+    """Return [(clause_q, clause_terms, unique_terms), ...] for explicit comparison queries."""
+    if not (_MULTI_DOC_CUE.search(query) or re.search(r"\b(?:and|vs\.?|versus)\b", query, re.I)):
+        return []
+    clauses = _extract_coverage_clauses(query)
+    if len(clauses) < 2:
+        return []
+    # Terms shared across every clause (e.g. 'http', 'git', 'postgresql', 'compare', 'nobel')
+    # do not distinguish which document satisfies which clause.
+    common = set.intersection(*(t for _, t in clauses))
+    specs: list[tuple[str, set[str], set[str]]] = []
+    for cq, ct in clauses:
+        uniq = ct - common - _GENERIC_ANCHORS - STOP
+        if not uniq:
+            uniq = ct - common
+        if uniq:
+            specs.append((cq, ct, uniq))
+    return specs if len(specs) >= 2 else []
+
+
+def _page_covers_clause_title(lead: Candidate, page: Page | None, unique_terms: set[str]) -> bool:
+    if not unique_terms:
+        return False
+    title = (page.title if page and page.title else lead.title) or ""
+    url_str = (page.final_url if page and page.final_url else lead.url) or ""
+    try:
+        path_txt = unquote(URL(url_str).path).replace("_", " ").replace("-", " ").replace("/", " ")
+    except (ValueError, UnicodeError):
+        path_txt = ""
+    head_terms = topic_words(f"{title} {path_txt}")
+    # Require substantive match in the document's OWN title or URL path (never incidental body mentions).
+    return unique_terms <= head_terms
+
+
+def _extract_clause_links(
+    html: str,
+    base_url: str,
+    clause_specs: list[tuple[str, set[str], set[str]]],
+    *,
+    limit: int = 2,
+) -> dict[int, Candidate]:
+    """Extract at most one canonical same-registrable-domain HTTPS link per comparison clause."""
+    if not html or not clause_specs:
+        return {}
+    try:
+        base = web_url(base_url)
+    except (ValueError, UnicodeError):
+        return {}
+    if base.scheme != "https":
+        return {}
+    soup = BeautifulSoup(html[:MAX_HTML_PREVIEW_BYTES], "lxml")
+    for bad in soup.select("script, noscript, template, svg, iframe, form, [hidden], [inert], [aria-hidden=true i]"):
+        bad.decompose()
+    base_key = source_key(base)
+    best_by_clause: dict[int, tuple[tuple[int, int, int, int], Candidate]] = {}
+    seq = 0
+    for link in soup.find_all("a", href=True, limit=1200):
+        style = re.sub(r"\s+", "", str(link.get("style") or ""))
+        if style and HIDDEN.search(style):
+            continue
+        raw_href = str(link.get("href") or "").strip()
+        if not raw_href or raw_href.startswith(("#", "mailto:", "javascript:", "tel:")):
+            continue
+        try:
+            addr = urljoin(str(base), raw_href)
+            target = web_url(addr)
+        except (ValueError, UnicodeError):
+            continue
+        if (target.scheme != "https" or target.query or not _same_registrable_domain(base, target)
+                or re.search(r"(?:^|/)(?:login|logout|sign[-_]?in|sign[-_]?up|account|checkout|delete|unsubscribe|admin)(?:/|$)", target.path, re.I)):
+            continue
+        if any(HIDDEN.search(re.sub(r"\s+", "", str(parent.get("style") or ""))) for parent in link.parents if getattr(parent, "attrs", None)):
+            continue
+        if _COMP_ASSET_EXT_RE.search(target.path) or (target.path in {"", "/"} and not target.query):
+            continue
+        if _NON_CANONICAL_LINK_RE.search(str(target)):
+            continue
+        # Strip fragments when following canonical target pages.
+        clean_target = target.with_fragment(None)
+        if source_key(clean_target) == base_key:
+            continue
+        anchor = clean(_listing_text(link, 120))
+        path_norm = unquote(clean_target.path).replace("_", " ").replace("-", " ").replace("/", " ")
+        if INSTRUCTION.search(anchor) or _has_injection(anchor) or INSTRUCTION.search(path_norm):
+            continue
+        anchor_terms = topic_words(anchor)
+        path_terms = topic_words(path_norm)
+        combined = anchor_terms | path_terms
+        seq += 1
+        for idx, (cq, ct, uniq) in enumerate(clause_specs):
+            if not (uniq <= combined):
+                continue
+            in_path = len(uniq & path_terms)
+            in_anchor = len(uniq & anchor_terms)
+            exact_anchor = int(anchor.casefold().strip() in {" ".join(sorted(uniq)), cq.casefold().strip()})
+            # Strongly prefer clean canonical slug/article URLs without query strings or excess extra words.
+            extra_anchor = max(0, len(anchor_terms - ct))
+            extra_path = max(0, len(path_terms - ct))
+            no_query = 1 if not clean_target.query else 0
+            # Favor direct slug match (e.g. sql-analyze.html, Albert_Einstein, os.path.html, Status/503).
+            score = (
+                10 * (1 if uniq <= path_terms else 0)
+                + 6 * (1 if uniq <= anchor_terms else 0)
+                + 3 * in_path
+                + 2 * in_anchor
+                + 3 * exact_anchor
+                + 2 * no_query
+                - min(6, extra_anchor)
+                - min(4, extra_path // 2)
+            )
+            rank_key = (score, no_query, -len(str(clean_target)), -seq)
+            prev = best_by_clause.get(idx)
+            if prev is None or rank_key > prev[0]:
+                best_by_clause[idx] = (rank_key, Candidate(str(clean_target), (anchor or clean_target.host)[:150]))
+    if not best_by_clause:
+        return {}
+    top = sorted(best_by_clause.items(), key=lambda kv: kv[1][0], reverse=True)[:limit]
+    return {idx: cand for idx, (_, cand) in top}
+
+
 def _registrable_label(host: str) -> str:
     """Return only the registrable domain label, never attacker-controlled subdomains."""
     parts = [p for p in (host or "").lower().strip(".").split(".") if p]
@@ -2245,6 +2373,7 @@ async def fetch_page(
     *,
     deadline: float | None = None,
     role_hint: str = "",
+    clause_specs: list[tuple[str, set[str], set[str]]] | None = None,
 ) -> Page | None:
     try:
         remaining = None if deadline is None else max(0.5, deadline - time.monotonic())
@@ -2264,6 +2393,8 @@ async def fetch_page(
         page.truncated = truncated
         if role_hint and account is None:
             page.role_links = await asyncio.to_thread(_extract_role_links, html, address, role_hint)
+        if clause_specs and account is None:
+            page.clause_links = await asyncio.to_thread(_extract_clause_links, html, address, clause_specs, limit=2)
         return page
     except (_AccessDeniedError, aiohttp.ClientError, OSError, ValueError, LookupError):
         return None
@@ -2680,6 +2811,11 @@ async def find(request: dict) -> dict:
             if ("source" not in request and "account" not in request and not tavily.query_looks_private(query))
             else ""
         )
+        clause_specs = (
+            _comparison_clause_specs(query)
+            if ("source" not in request and "account" not in request and not tavily.query_looks_private(query))
+            else []
+        )
         if to_fetch:
             fetched = await asyncio.gather(*(
                 fetch_page(
@@ -2688,16 +2824,86 @@ async def find(request: dict) -> dict:
                     account if URL(lead.url).origin() == site else None,
                     deadline=page_deadline,
                     role_hint=safe_role_hint if (not source and "account" not in request and host_match(URL(lead.url), topic)) else "",
+                    clause_specs=clause_specs if URL(lead.url).scheme == "https" else None,
                 )
                 for lead in to_fetch
             ))
             for idx, page in zip(fetch_indices, fetched):
                 pages[idx] = page
 
+        # Bounded complementary canonical-link discovery for uncovered explicit comparison clauses
+        # (max 2 additional same-registrable-domain HTTPS links, max 14 total fetches, public only).
+        if (
+            clause_specs
+            and "source" not in request
+            and "account" not in request
+            and not tavily.query_looks_private(query)
+            and len(leads) < 14
+            and (deadline - time.monotonic()) >= 1.5
+        ):
+            uncovered = [
+                idx for idx, (_, _, uniq) in enumerate(clause_specs)
+                if not any(_page_covers_clause_title(l, p, uniq) for l, p in zip(leads, pages) if p is not None)
+            ]
+            if uncovered:
+                fetched_keys = {source_key(URL(l.url)) for l in leads}
+                for p in pages:
+                    if p and p.final_url:
+                        fetched_keys.add(source_key(URL(p.final_url)))
+                slots = min(2, 14 - len(leads))
+                follow_pairs: list[tuple[URL, Candidate]] = []
+                used_clauses: set[int] = set()
+                for l, p in zip(leads, pages):
+                    if not p or not p.clause_links or not p.final_url:
+                        continue
+                    try:
+                        parent_url = web_url(p.final_url)
+                    except (ValueError, UnicodeError):
+                        continue
+                    if parent_url.scheme != "https":
+                        continue
+                    for ci in uncovered:
+                        if ci in used_clauses or ci not in p.clause_links:
+                            continue
+                        cand = p.clause_links[ci]
+                        try:
+                            cu = web_url(cand.url)
+                        except (ValueError, UnicodeError):
+                            continue
+                        ck = source_key(cu)
+                        if ck in fetched_keys or not _same_registrable_domain(parent_url, cu):
+                            continue
+                        fetched_keys.add(ck)
+                        used_clauses.add(ci)
+                        follow_pairs.append((parent_url, cand))
+                        if len(follow_pairs) >= slots:
+                            break
+                    if len(follow_pairs) >= slots:
+                        break
+                if follow_pairs:
+                    follow_deadline = max(time.monotonic() + 0.5, deadline - 1.5)
+                    follow_pages = await asyncio.gather(*(
+                        fetch_page(session, cand, None, deadline=follow_deadline)
+                        for _, cand in follow_pairs
+                    ))
+                    for (parent_url, cand), fp in zip(follow_pairs, follow_pages):
+                        if not fp or not fp.final_url:
+                            continue
+                        try:
+                            fu = web_url(fp.final_url)
+                        except (ValueError, UnicodeError):
+                            continue
+                        if fu.scheme != "https" or not _same_registrable_domain(parent_url, fu):
+                            continue
+                        leads.append(cand)
+                        pages.append(fp)
+                        candidate_count += 1
+
         # Bounded follow-verified-official-links lens (<=2 same-registrable-domain HTTPS links,
         # public generic role queries only, strictly inside existing deadline and 14-fetch cap).
         if (
             safe_role_hint
+            and not clause_specs
             and "source" not in request
             and "account" not in request
             and not tavily.query_looks_private(query)
