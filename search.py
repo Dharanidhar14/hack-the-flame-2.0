@@ -2759,6 +2759,27 @@ async def find(request: dict) -> dict:
             for idx, page in zip(fetch_indices, fetched):
                 pages[idx] = page
 
+        if (os.environ.get("TRUSTSEARCH_LINKED_EVIDENCE","0")=="1"
+                and "source" not in request and "account" not in request
+                and not max_age and not hint and not topic.years and not topic.versions
+                and not tavily.query_looks_private(query)
+                and deadline-time.monotonic()>3.0):
+            import linked_evidence
+            try:
+                async with asyncio.timeout(.7):
+                    linked = await asyncio.to_thread(linked_evidence.proposals,query,leads,pages,Candidate,_has_injection)
+            except (TimeoutError,ValueError,TypeError):
+                linked=[]
+            if linked and deadline-time.monotonic()>2.5:
+                recovered = await _gather_pages_until((
+                    fetch_page(session,lead,None,deadline=deadline-2.0) for lead in linked
+                ),deadline-2.0)
+                for lead,page in zip(linked,recovered):
+                    if page and page.final_url==lead.url and page.passages and not (page.truncated or page.replaced or page.superseded):
+                        leads.append(lead)
+                        pages.append(page)
+                        candidate_count+=1
+
     diagnostics.retrieval(candidate_count, len(leads), sum(page is not None for page in pages))
     # Keep the event loop responsive to the server deadline on long documents.
     result = await asyncio.to_thread(rerank, query, topic, role, max_age,
