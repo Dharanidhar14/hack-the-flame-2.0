@@ -2756,6 +2756,14 @@ async def find(request: dict) -> dict:
                 off_leads=await python_current_catalog.resolve(
                     session,query,off_deadline,_search_user_agent(),Candidate)
                 if off_leads:off_used=["python_current_catalog"]
+            if (not catalog and not off_leads and not hint and not max_age
+                    and "source" not in request and "account" not in request
+                    and not tavily.query_looks_private(query)
+                    and os.environ.get("TRUSTSEARCH_GIT_CATALOG","0")=="1"):
+                import git_catalog
+                off_leads=await git_catalog.resolve(
+                    session,query,off_deadline,_search_user_agent(),Candidate)
+                if off_leads:off_used=["git_catalog"]
             # Verify official candidates first; do NOT stop early if they lack substantive evidence.
             official_sufficient = False
             if off_leads:
