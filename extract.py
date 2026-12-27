@@ -2706,6 +2706,37 @@ def extract_document_from_html(
     used_ids: set[str] = set()
     tables_by_id: dict[str, TableRecord] = {}
     seen_prose_sigs: set[str] = set()
+    _pre_h_re = re.compile(r"^h([1-6])$")
+    _pre_toc_line_re = re.compile(r"(?:\.\s*){4,}\d+\s*$")
+
+    def _is_non_user_spec_heading(tag: Tag) -> bool:
+        return (
+            isinstance(tag, Tag)
+            and tag.name == "span"
+            and not _node_is_user_content(tag)
+            and any(_pre_h_re.match(c) for c in (tag.get("class") or []))
+        )
+
+    def _is_preformatted_spec_block(pre_tag: Tag) -> bool:
+        if _node_is_user_content(pre_tag):
+            return False
+        if any(_is_non_user_spec_heading(sp) for sp in pre_tag.find_all("span", class_=_pre_h_re)):
+            return True
+        pre_classes = set(pre_tag.get("class") or [])
+        if "newpage" in pre_classes:
+            return True
+        return bool(pre_tag.find("span", class_="grey"))
+
+    _is_preformatted_spec = (
+        not root.find(["h1", "h2", "h3", "h4", "h5", "h6"])
+        and sum(
+            1
+            for _pre in root.find_all("pre")
+            if not _node_is_user_content(_pre)
+            for _sp in _pre.find_all("span", class_=_pre_h_re)
+            if not _node_is_user_content(_sp)
+        ) >= 2
+    )
     heading_stack: list[tuple[int, str]] = []
     pending_lines: list[str] = []
     pending_unit_hint: str = ""
@@ -3185,6 +3216,90 @@ def extract_document_from_html(
                     pending_anchor_id = local_anchor
                     pending_lines.append(label)
                     continue
+
+            # Structured preformatted technical specifications (e.g. legacy HTML RFCs
+            # whose section hierarchy is encoded as <span class="h1..h6"> inside <pre>).
+            if name == "pre" and _is_preformatted_spec and _is_preformatted_spec_block(child):
+                in_user = _node_is_user_content(child)
+                pre_buf: list[str] = []
+
+                def _flush_pre_buf() -> None:
+                    nonlocal pending_quarantined, pending_quoted, pending_user_content
+                    if not pre_buf:
+                        return
+                    joined = "".join(pre_buf)
+                    pre_buf.clear()
+                    # Split on blank lines while preserving contiguous flat-text tables/code.
+                    blocks = re.split(r"\n[ \t]*\n+", joined)
+                    for blk in blocks:
+                        lines = [ln.rstrip() for ln in blk.splitlines() if ln.strip()]
+                        if not lines:
+                            continue
+                        toc_lines = sum(1 for ln in lines if _pre_toc_line_re.search(ln))
+                        if len(lines) >= 2 and toc_lines * 10 >= len(lines) * 7:
+                            continue
+                        is_tabular_or_code = any(
+                            re.match(r"^[ \t]*(?:[+][-+=]+[+]|[|].*[|]|\{0x|0x[0-9a-fA-F]{2})", ln)
+                            for ln in lines
+                        ) or (
+                            len(lines) >= 2
+                            and all(re.match(r"^[ \t]{4,}", ln) for ln in lines)
+                        )
+                        if is_tabular_or_code:
+                            raw_blk = "\n".join(lines)
+                        else:
+                            raw_blk = re.sub(r"\s+", " ", " ".join(ln.strip() for ln in lines)).strip()
+                        if not raw_blk:
+                            continue
+                        txt_b, qc_b, qtc_b = sanitize_block(
+                            raw_blk,
+                            in_quote_tag=False,
+                            in_user_content=in_user,
+                            context_text=_heading_path_str(heading_stack),
+                        )
+                        if txt_b:
+                            if in_user:
+                                pending_user_content = True
+                            pending_lines.append(txt_b)
+                            pending_quarantined += qc_b
+                            pending_quoted += qtc_b
+
+                for sub in child.children:
+                    if isinstance(sub, NavigableString):
+                        pre_buf.append(str(sub))
+                        continue
+                    if not isinstance(sub, Tag):
+                        continue
+                    sub_classes = set(sub.get("class") or [])
+                    if sub.name == "hr" or "grey" in sub_classes or "noprint" in sub_classes:
+                        continue
+                    h_lvl = None
+                    if sub.name == "span" and not _node_is_user_content(sub):
+                        for cls in sub_classes:
+                            m_h = _pre_h_re.match(cls)
+                            if m_h:
+                                h_lvl = int(m_h.group(1))
+                                break
+                    if h_lvl is not None:
+                        _flush_pre_buf()
+                        _flush_section(include_unit_hint=True)
+                        raw_h = re.sub(r"\s+", " ", sub.get_text(" ", strip=True))
+                        raw_h = re.sub(r"^((?:Appendix\s+)?[A-Z0-9]+(?:\.[0-9]+)*)\s+\.", r"\1.", raw_h)
+                        h_title, h_qc = _sanitize_title(raw_h)
+                        if h_qc:
+                            pending_quarantined += h_qc
+                        a_tag = sub.find("a", id=True)
+                        raw_anchor = (a_tag.get("id") or "").strip() if a_tag else (sub.get("id") or "").strip()
+                        h_anchor = _safe_anchor(raw_anchor, in_user=in_user)
+                        while heading_stack and heading_stack[-1][0] >= h_lvl:
+                            heading_stack.pop()
+                        if h_title:
+                            heading_stack.append((h_lvl, h_title))
+                        pending_anchor_id = h_anchor
+                        continue
+                    pre_buf.append(sub.get_text())
+                _flush_pre_buf()
+                continue
 
             # Atomic prose blocks.
             if name in {"p", "blockquote", "pre", "figcaption"}:
@@ -3920,6 +4035,7 @@ def _evidence(slices: list[SliceData], query: str) -> list[_Evidence]:
         return rows
     n = len(rows)
     mean = max(1, sum(s.tokens for s in slices) / n)
+    max_hits = max(len(e.hits) for e in rows)
     idf = {t: math.log1p((n - count + 0.5) / (count + 0.5)) for t, count in frequency.items()}
     for evidence in rows:
         sl = evidence.item
@@ -3947,6 +4063,13 @@ def _evidence(slices: list[SliceData], query: str) -> list[_Evidence]:
                 score += 2.0 * (len(evidence.row_anchors) / len(non_year))
         if sl.kind == "chart" and _CHART_QUERY_CUE.search(query):
             score += 2
+        if (
+            len(terms) >= 4
+            and max_hits >= 2
+            and len(evidence.hits) == 1
+            and not (code_symbols and symbol_hits.get(id(sl)))
+        ):
+            score *= 0.85
         if "[Provenance: user-submitted content]" in sl.content:
             score *= 0.7
         evidence.score = score
