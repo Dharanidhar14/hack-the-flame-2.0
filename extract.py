@@ -2716,6 +2716,9 @@ def extract_document_from_html(
     next_items = pre_next if pre_next is not None else _extract_next_data_text(raw_soup)
     is_login = _looks_like_login_wall(html, soup=raw_soup)
 
+    if os.environ.get("TRUSTSEARCH_EXACT_PUBLIC_MANUAL","0")=="1" and not is_login:
+        import manual_catalog
+        manual_catalog.restore_sqlite_headings(raw_soup,url,_has_injection)
     saw_hidden_injection = _strip_hidden_and_chrome(raw_soup)
     nav_injection=False
     if os.environ.get("TRUSTSEARCH_NAV_EVIDENCE","0")=="1" and not is_login:
@@ -4835,6 +4838,11 @@ def select_source_evidence(doc, query, *, allow_plan=True, role_facet=None):
     """
     ranked = _evidence(doc.slices + _focused_table_slices(doc, query), query)
     selected = _select_evidence(_prefer_focused(ranked, doc), query)
+    if allow_plan and os.environ.get("TRUSTSEARCH_EXACT_PUBLIC_MANUAL","0")=="1":
+        import manual_catalog
+        manual=manual_catalog.select_sqlite(doc,query,ranked,_has_injection)
+        if manual:
+            return ranked,[manual]+[e for e in selected if e.item.slice_id!=manual.item.slice_id]
     if allow_plan and os.environ.get("TRUSTSEARCH_EXACT_DEFINITIONS","0")=="1":
         import exact_definitions
         exact=exact_definitions.option(doc,query,ranked,_split_sentences_quote_aware,_has_injection)

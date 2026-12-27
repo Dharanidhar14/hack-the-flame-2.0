@@ -2748,6 +2748,37 @@ async def find(request: dict) -> dict:
                             diagnostics.retrieval(1,1,1)
                             return {"results":[{"url":index_url,"title":title,"date":row.stamp.isoformat(),
                                 "trust":source_trust(URL(index_url),title,True),"why":why}]}
+            if (os.environ.get("TRUSTSEARCH_EXACT_PUBLIC_MANUAL","0")=="1"
+                    and "account" not in request and "source" not in request
+                    and not role and not max_age and not tavily.query_looks_private(query)):
+                import manual_catalog
+                requested=manual_catalog.request(query)
+                if requested and deadline-time.monotonic()>3:
+                    address,name,kind=requested
+                    try:
+                        end=min(deadline-2.0,time.monotonic()+6.5)
+                        if download is _ORIG_DOWNLOAD:
+                            final,html,truncated=await _download_ex(session,address,
+                                timeout_seconds=max(.5,end-time.monotonic()),no_redirect=True)
+                        else:
+                            final,html=await download(session,address,None)
+                            truncated=False
+                        remaining=end-time.monotonic()
+                        if final==address and not truncated and remaining>.25:
+                            proof=await asyncio.wait_for(asyncio.to_thread(manual_catalog.proof,
+                                address,html,query,name,kind),timeout=remaining)
+                            if proof:
+                                import extract
+                                doc,body=proof
+                                title=doc.page_title
+                                if not (_has_injection(title) or INSTRUCTION.search(title) or INSTRUCTION.search(body)):
+                                    extract._cache_put((address,extract._auth_fingerprint(None)),doc)
+                                    diagnostics.search_outcome(reason="ok",official_hits=1,official_sources=1)
+                                    diagnostics.retrieval(1,1,1)
+                                    return {"results":[{"url":address,"title":title[:150],"date":doc.date,
+                                        "trust":source_trust(URL(address),title,True),"why":body}]}
+                    except (TimeoutError,aiohttp.ClientError,_AccessDeniedError,OSError,ValueError,LookupError):
+                        pass
             off_deadline = min(deadline - 5.0, time.monotonic() + 4.5)
             names = () if "account" in request or "source" in request else api_catalog.symbols(query)
             catalog = await api_catalog.lookup(session, names, off_deadline, _search_user_agent())
