@@ -38,3 +38,40 @@ $env:TRUSTSEARCH_SHARED_PIPELINE = '1'
 ```
 
 These commands start a local engine and tests, not a graded benchmark.
+
+## V5 primary-source recovery candidate (independent post-event work)
+
+Architectural references: [Slay Search](https://github.com/NischaySai35/slay-search),
+[SutliCore](https://github.com/patel-aaditya/SutliCore) (overlapping implementation) and
+[Slice](https://github.com/aditya-sridhar-git/slice-hack-the-flame-2.0-submission).
+These were studied as technical references. The adapters here are independent
+implementations against public source formats, not copied competitors' source.
+
+Enable the four specialized adapters together for local candidate QA:
+
+```powershell
+$env:TRUSTSEARCH_SHARED_PIPELINE = '1'
+$env:TRUSTSEARCH_SEC_XBRL = '1'
+$env:TRUSTSEARCH_RELEASE_CATALOG = '1'
+$env:TRUSTSEARCH_CASELAW = '1'
+$env:TRUSTSEARCH_NOBEL_CATALOG = '1'
+$env:TRUSTSEARCH_ENABLE_TAVILY = '0'
+& .\.venv\Scripts\python.exe -m pytest -q
+& .\.venv\Scripts\python.exe server.py --port 8787
+```
+
+- SEC: independently verified filing accession, fiscal periods, units and
+  signed XBRL amounts from the [official EDGAR APIs](https://www.sec.gov/search-filings/edgar-application-programming-interfaces).
+  Filing HTML remains preferred; alternate tagged data does not prove printed
+  statement layout. Rate limits/authentication challenges are not bypassed.
+- Releases: official release histories and independently corroborating
+  version/date pages for Go, Ruby, SQLite, Rust, PostgreSQL and Django.
+- Legal: exact verified reporter citation from the
+  [Caselaw Access Project](https://case.law/) and actual court opinion text.
+- Nobel: [Nobel Prize API](https://data.nobelprize.org/specification/) resolves
+  described laureates, while literal facts are extracted from the Foundation's
+  public facts page.
+
+The adapters default off until enabled, and the candidate is NOT an official
+graded result. No API key is needed for the public-source controlled replays.
+Do not use an official grading launcher for local verification.

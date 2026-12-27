@@ -26,6 +26,10 @@ import http_identity
 import official
 import tavily
 import api_catalog
+import sec_facts
+import release_catalog
+import case_catalog
+import nobel_catalog
 from extract import _has_injection
 from bs4 import BeautifulSoup
 from dateutil.parser import parse
@@ -90,9 +94,10 @@ class SearchError(Exception):
 
 
 class _AccessDeniedError(Exception):
-    def __init__(self, status: int):
+    def __init__(self, status: int, *, public_alternate_allowed: bool = False):
         super().__init__(f"Access denied (HTTP {status}).")
         self.status = status
+        self.public_alternate_allowed = public_alternate_allowed
 
 
 @dataclass
@@ -361,6 +366,9 @@ class Page:
     published_month: date | None = None
     resolved_release: tuple[str, date] | None = None
     proof_html: str = field(default="", repr=False)
+    xbrl_alternate: bool = False
+    xbrl_doc: object | None = field(default=None, repr=False)
+    release_proof: object | None = field(default=None, repr=False)
 
 
 def public_socket(address):
@@ -478,7 +486,17 @@ async def _download_ex(
                     url = web_url(urljoin(str(url), location))
                     continue
                 if response.status in {401, 403}:
-                    raise _AccessDeniedError(response.status)
+                    alternate=False
+                    if (response.status==403 and account is None and sec_facts.parse_url(str(url))
+                            and not response.headers.get("Retry-After")):
+                        # Honor rate limits and challenges; official XBRL is a
+                        # different, documented public data source, not a retry.
+                        try:
+                            preview=(await response.content.read(4096)).decode("utf-8","replace")
+                            alternate=not sec_facts.access_challenge(preview)
+                        except (OSError,ValueError,AttributeError,TimeoutError):
+                            alternate=False
+                    raise _AccessDeniedError(response.status,public_alternate_allowed=alternate)
                 response.raise_for_status()
                 ctype = (response.content_type or "").lower()
                 is_pdf = ctype == "application/pdf" or (
@@ -1886,6 +1904,11 @@ def rank(candidate: Candidate, page: Page | None, topic: Topic, role: set[str],
     coverage = len(terms & (context | best_terms)) / len(terms)
     verified_hist = bool(page and page.resolved_release and _requested_release(query, page))
     min_cov = 0.10 if verified_hist else 0.25
+    if verified_hist and page.release_proof and release_catalog.project_for(query)==page.release_proof.project:
+        # Title/date match is already independently verified from both the
+        # official series index and the cited source. Do not lose an older
+        # selected release just because the query's cutoff year differs.
+        min_cov=min(min_cov,1/max(1,len(terms)))
     if coverage < min_cov:
         return None
     support = len(terms & best_terms) / len(terms)
@@ -1946,8 +1969,13 @@ def rank(candidate: Candidate, page: Page | None, topic: Topic, role: set[str],
         flags.append("Possibly superseded.")
     if page and page.truncated:
         flags.append("Preview only.")
+    if page and page.xbrl_alternate:
+        flags.append("SEC tagged filing facts; statement layout unverified.")
     if best:
-        detail = excerpt(best, terms)
+        if page and page.release_proof and page.resolved_release and _RELEASE_INTENT.search(query):
+            detail=page.release_proof.title+" — "+page.release_proof.date_text
+        else:
+            detail = excerpt(best, terms)
         unsafe = INSTRUCTION.search(detail) or _has_injection(detail) or _has_injection(best.context)
         flags.append("Check source for evidence." if unsafe else detail)
     elif page:
@@ -1980,16 +2008,41 @@ _AS_OF = re.compile(r"\bas of\s+(\d{4}-\d\d-\d\d|[a-z]+ \d{1,2},? \d{4}|\d{1,2} 
 def _mark_release(lead: Candidate, page: Page) -> None:
     """Called only for fetched official resolver results, never search listings."""
     url = URL(lead.url)
-    is_release_path = bool(re.search(r"/releases?/", url.path, re.I)) or (
-        (url.host or "").lower() == "nodejs.org" and "/blog/release/" in url.path.lower()
+    host=(url.host or "").lower()
+    official_history=(
+        (host=="go.dev" and re.fullmatch(r"/blog/go\d+\.\d+",url.path))
+        or (host in {"www.ruby-lang.org","ruby-lang.org"} and re.fullmatch(r"/en/news/\d{4}/\d{2}/\d{2}/ruby-\d+-\d+-0-released/",url.path))
+        or (host in {"sqlite.org","www.sqlite.org"} and re.fullmatch(r"/releaselog/\d+_\d+(?:_0)?\.html",url.path))
+        or (host=="www.postgresql.org" and re.fullmatch(r"/docs/release/\d+(?:\.\d+){1,2}/",url.path))
+        or (host=="blog.rust-lang.org" and re.fullmatch(r"/\d{4}/\d{2}/\d{2}/Rust-\d+\.\d+\.0/?",url.path,re.I))
+        or (host=="docs.djangoproject.com" and re.fullmatch(r"/en/(?:dev|\d+\.\d+)/releases/\d+\.\d+/",url.path))
     )
+    is_release_path = bool(re.search(r"/releases?/", url.path, re.I)) or (
+        host == "nodejs.org" and "/blog/release/" in url.path.lower()
+    ) or bool(official_history)
     if (not lead.published or not page.final_url or url.scheme != "https"
             or source_key(URL(page.final_url)) != source_key(url)
             or not is_release_path
             or _PREVIEW.search(page.title) or _has_injection(page.title) or INSTRUCTION.search(page.title)):
         return
+    if (official_history and lead.summary.startswith("Official release history records initial stable release")
+            and page.release_proof is not None and page.release_proof.stamp==lead.published
+            and re.search(r"(?<![\d.])"+re.escape(page.release_proof.version)+r"(?![\d.])",lead.title)):
+        page.resolved_release=(page.release_proof.version,lead.published)
+        return
     numbers = _RELEASE_NUMBER.findall(page.title)
     if len(numbers) == 1 and numbers == _RELEASE_NUMBER.findall(lead.title):
+        if official_history and lead.summary.startswith("Official release history records initial stable release"):
+            # A catalog date is metadata, not a substitute for the cited
+            # announcement. Require independent corroboration on that page.
+            stamp=lead.published
+            forms={stamp.isoformat(),f"{stamp.strftime('%B')} {stamp.day}, {stamp.year}",
+                   f"{stamp.day} {stamp.strftime('%B')} {stamp.year}",f"{stamp.strftime('%b')} {stamp.day}, {stamp.year}",
+                   f"{stamp.day} {stamp.strftime('%b')} {stamp.year}"}
+            evidence=page.title+" "+" ".join(p.context for p in page.passages[:35])
+            if page.published!=stamp and not any(f.casefold() in evidence.casefold() for f in forms):
+                return
+            page.published=stamp
         page.resolved_release = (numbers[0], lead.published)
 
 
@@ -2142,14 +2195,61 @@ async def fetch_page(session, candidate: Candidate, account, *, deadline: float 
             else:
                 address, html = await download(session, candidate.url, account)
             truncated = False
-        page = await asyncio.to_thread(read_page, html)
+        proof=None
+        if os.environ.get("TRUSTSEARCH_RELEASE_CATALOG","0")=="1" and account is None and not truncated and getattr(candidate,"verified_release_catalog",False):
+            proof=await asyncio.to_thread(release_catalog.page_proof,address,html)
+            if proof and (proof.stamp!=candidate.published or _has_injection(proof.title+" "+proof.date_text)):
+                proof=None
+        if (os.environ.get("TRUSTSEARCH_NOBEL_CATALOG","0")=="1" and account is None
+                and not truncated and getattr(candidate,"verified_nobel_catalog",False)):
+            import extract
+            doc=await asyncio.to_thread(extract.extract_document_from_html,html,address)
+            fact=nobel_catalog.facts_slice(doc)
+            if fact:
+                # Both source ranking and first open use the Foundation's own
+                # compact fact block; no generated laureate facts are needed.
+                page=Page(doc.page_title,[Passage(fact.content,fact.title)],None,False)
+                page.final_url=address
+                extract._cache_put((candidate.url,extract._auth_fingerprint(None)),doc)
+                return page
+        if proof:
+            # The designated official release-date page already contains the
+            # exact version/date statement. Avoid ranking thousands of
+            # unrelated change notes behind it.
+            page=Page(proof.title,[Passage(proof.date_text,proof.title)],proof.stamp,False)
+            page.release_proof=proof
+        else:
+            if os.environ.get("TRUSTSEARCH_CASELAW","0")=="1" and account is None and not truncated and case_catalog.parse_url(address):
+                html=await asyncio.to_thread(case_catalog.prepare_html,html,address)
+            page = await asyncio.to_thread(read_page, html)
         page.final_url = address
         page.truncated = truncated
         if (os.environ.get("TRUSTSEARCH_SHARED_PIPELINE", "0") == "1" and account is None
                 and not truncated and len(html) <= 1_500_000 and html.lstrip().startswith("<")):
             page.proof_html = html
         return page
-    except (_AccessDeniedError, aiohttp.ClientError, OSError, ValueError, LookupError):
+    except _AccessDeniedError as exc:
+        if (os.environ.get("TRUSTSEARCH_SEC_XBRL","0")=="1" and exc.public_alternate_allowed
+                and exc.status==403 and account is None and sec_facts.parse_url(candidate.url)):
+            end=deadline if deadline is not None else time.monotonic()+4
+            bundle=await sec_facts.fetch_bundle(session,candidate.url,deadline=end,user_agent=_search_user_agent())
+            if bundle:
+                # Parse once into the very same source model as /inspect.
+                # For alternate XBRL, never rank the entire unfiltered data
+                # dump: choose actual query-associated labeled rows instead.
+                import extract
+                doc=await asyncio.to_thread(extract.extract_document_from_html,bundle.html,candidate.url)
+                doc.date=bundle.meta.filed.isoformat()
+                doc.xbrl_alternate=True
+                doc.warnings.append(extract.make_warning("partial","Official SEC XBRL facts from exact filing accession; original filing HTML and statement placement not verified."))
+                extract._cache_put((candidate.url,extract._auth_fingerprint(None)),doc)
+                page=Page(doc.page_title,[],bundle.meta.filed,False)
+                page.final_url=candidate.url
+                page.xbrl_alternate=True
+                page.xbrl_doc=doc
+                return page
+        return None
+    except (aiohttp.ClientError, OSError, ValueError, LookupError):
         return None
 
 
@@ -2157,10 +2257,29 @@ def rerank(query, topic, role, max_age, role_discovery, leads, pages):
     today = datetime.now(timezone.utc).date()
     ranked = []
     for candidate, page in zip(leads, pages):
-        result = rank(candidate, page, topic, role, today, max_age,
+        exact_rows=None
+        scoring_page=page
+        if page and page.xbrl_alternate and page.xbrl_doc is not None:
+            exact_rows=sec_facts.select_rows(page.xbrl_doc,query)
+            if exact_rows:
+                # Shared proof: this exact table will be reconstructed by
+                # /inspect and /open; the unrelated concepts never rank.
+                scoring_page=replace(page,passages=[Passage(exact_rows.content,exact_rows.title)])
+        result = rank(candidate, scoring_page, topic, role, today, max_age,
                       role_discovery=role_discovery, query=query)
+        if (not result and page and not page.truncated and getattr(candidate,"verified_caselaw_catalog",False)
+                and page.final_url and case_catalog.parse_url(page.final_url)==case_catalog.parse_url(candidate.url)):
+            scoped=case_catalog.claim_query(candidate.url,query)
+            if scoped and len(Topic(scoped).terms)>=4:
+                result=rank(candidate,scoring_page,Topic(scoped),role,today,max_age,
+                            role_discovery=role_discovery,query=scoped)
         if result:
-            ranked.append((*result, page))
+            score,hit=result
+            if exact_rows:
+                detail=sec_facts.why_from_slice(exact_rows,query)
+                if detail and not _has_injection(detail):
+                    hit["why"]="SEC tagged filing facts; statement layout unverified. "+detail
+            ranked.append((score,hit,scoring_page))
     return {"results": order_results(query, topic, ranked)}
 
 

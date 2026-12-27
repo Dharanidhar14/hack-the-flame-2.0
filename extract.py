@@ -373,6 +373,7 @@ class ParsedDocument:
     raw_html_chars: int = 0
     fetched_at: float = field(default_factory=time.monotonic)
     tables_by_id: dict[str, TableRecord] = field(default_factory=dict)
+    xbrl_alternate: bool = False
 
 
 # ---------------------------------------------------------------------------
@@ -2689,6 +2690,12 @@ def extract_document_from_html(
     pre_next: list[dict[str, str]] | None = None,
 ) -> ParsedDocument:
     """Parse HTML into structured, sanitized, stably addressed slices (single-pass when pre_soup supplied)."""
+    if os.environ.get("TRUSTSEARCH_CASELAW","0")=="1":
+        import case_catalog
+        if case_catalog.parse_url(url):
+            transformed=case_catalog.prepare_html(html,url)
+            if transformed!=html:
+                html=transformed;pre_soup=None;pre_ld=None;pre_next=None
     raw_soup = pre_soup if pre_soup is not None else BeautifulSoup(html, "lxml")
 
     # Extract embedded metadata and structured JSON before stripping <script> tags.
@@ -3600,6 +3607,19 @@ def extract_document_from_html(
                 )
             )
 
+    # A release page's own literal title and date line are a compact,
+    # deterministic source slice; no external catalog date is injected.
+    if os.environ.get("TRUSTSEARCH_RELEASE_CATALOG","0")=="1":
+        import release_catalog
+        proof=release_catalog.page_proof(url,html)
+        if proof and not _has_injection(proof.title+" "+proof.date_text):
+            text="## "+proof.title
+            if proof.date_text!=proof.title:text+="\n\n"+proof.date_text
+            sid=_assign_stable_id("official-release-proof","section",text[:120],used_ids)
+            slices.append(SliceData(sid,"section",proof.title,text,estimate_tokens(text),order=len(slices)))
+            doc_date=proof.stamp.isoformat()
+            page_title=proof.title
+
     return ParsedDocument(
         url=url,
         page_title=page_title,
@@ -4471,6 +4491,28 @@ def _fetch_and_parse_document(
         else ""
     )
 
+    if status==403 and account is None and not allow_private and os.environ.get("TRUSTSEARCH_SEC_XBRL","0")=="1":
+        # Same-accession public SEC XBRL is a documented independent evidence
+        # source. Preserve the actual filing link, never claim visual layout.
+        import sec_facts
+        if sec_facts.parse_url(canonical) and not sec_facts.access_challenge(raw_text):
+            async def get_alternate():
+                import search
+                connector=aiohttp.TCPConnector(ssl=search._ssl_context(),socket_factory=search.public_socket,limit=2)
+                async with aiohttp.ClientSession(connector=connector,cookie_jar=aiohttp.DummyCookieJar()) as session:
+                    return await sec_facts.fetch_bundle(session,canonical,deadline=deadline-1.0,user_agent=USER_AGENT)
+            try:
+                bundle=_run_async(get_alternate())
+            except (aiohttp.ClientError,OSError,TimeoutError,ValueError):
+                bundle=None
+            if bundle:
+                doc=extract_document_from_html(bundle.html,canonical)
+                doc.date=bundle.meta.filed.isoformat()
+                doc.xbrl_alternate=True
+                doc.warnings.append(make_warning("partial","Official SEC XBRL facts from exact filing accession; original filing HTML and statement placement not verified."))
+                _cache_put(cache_key,doc)
+                return doc
+
     if status in {401, 403} and not raw_text:
         raise ExtractError("blocked", f"Access denied (HTTP {status}).")
     if status >= 400 and _looks_like_bot_challenge(status, raw_text):
@@ -4671,6 +4713,17 @@ def _citation_evidence_query(url: str, query: str) -> str:
         u = URL(url)
     except ValueError:
         return query
+    if os.environ.get("TRUSTSEARCH_CASELAW","0")=="1":
+        import case_catalog
+        k=case_catalog.parse_url(url)
+        m=case_catalog.CITE.search(query)
+        if k and m and case_catalog.citation_key(m[0])==k:
+            scoped=case_catalog.claim_query(url,query)
+            if scoped:return scoped
+            tail=query[m.end():].strip()
+            claim=re.search(r"(?:claim|statement)\s*:\s*[\"“]([^\"”]{8,700})[\"”]",tail,re.I)
+            if claim:return claim[1]
+            if len(_terms(tail))>=4:return tail
     if u.scheme != "https" or u.host != "www.law.cornell.edu":
         return query
     path = re.fullmatch(r"/supremecourt/text/(\d{1,3})/(\d{1,4})/?", u.path)
@@ -4724,6 +4777,18 @@ def select_source_evidence(doc, query, *, allow_plan=True):
     """
     ranked = _evidence(doc.slices + _focused_table_slices(doc, query), query)
     selected = _select_evidence(_prefer_focused(ranked, doc), query)
+    if os.environ.get("TRUSTSEARCH_NOBEL_CATALOG","0")=="1" and re.search(r"\bnobel\b",query,re.I):
+        import nobel_catalog
+        compact=nobel_catalog.facts_slice(doc)
+        if compact:
+            exact=next((x for x in ranked if x.item.slice_id==compact.slice_id),None)
+            if exact:return ranked,[exact]+[e for e in selected if e.item.slice_id!=exact.item.slice_id]
+    if os.environ.get("TRUSTSEARCH_RELEASE_CATALOG","0")=="1":
+        import release_catalog
+        if release_catalog.project_for(query):
+            exact=next((x for x in ranked if x.item.slice_id=="official-release-proof"),None)
+            if exact:
+                return ranked,[exact]+[e for e in selected if e.item.slice_id!=exact.item.slice_id]
     if allow_plan and os.environ.get("TRUSTSEARCH_SHARED_PIPELINE", "0") == "1":
         exact = _unique_qualified_definition(ranked, query)
         if exact and (not selected or selected[0].item.kind == "section"):
@@ -4763,6 +4828,16 @@ def _inspect_impl(request: dict, *, allow_private: bool = False, enable_browser:
 
     evidence_query = _citation_evidence_query(url, query)
     ranked, selected = select_source_evidence(doc, evidence_query, allow_plan=account is None and "account" not in request and not allow_private)
+    if doc.xbrl_alternate:
+        import sec_facts
+        fact_table=sec_facts.select_rows(doc, query)
+        if fact_table:
+            selected=[_Evidence(fact_table,set(_terms(fact_table.content)),set(),"",score=100.0)]+[e for e in selected if e.item.slice_id!=fact_table.slice_id]
+    if os.environ.get("TRUSTSEARCH_CASELAW","0")=="1" and account is None and not allow_private:
+        import case_catalog
+        holding=case_catalog.holding_passage(doc,ranked,query)
+        if holding:
+            selected=[_Evidence(holding,set(_terms(holding.content)),set(),"",score=selected[0].score if selected else 1.0)]+[e for e in selected if e.item.slice_id!=holding.slice_id]
     warnings = list(doc.warnings)
     if len(selected) > MAX_OUTLINE_SLICES:
         selected = selected[:MAX_OUTLINE_SLICES]
@@ -4826,6 +4901,9 @@ def _open_impl(request: dict, *, allow_private: bool = False, enable_browser: bo
         if plan:
             title, content, inherited = plan
             target = SliceData(slice_id, "section", title, content, estimate_tokens(content), warnings=inherited)
+    if target is None and slice_id.startswith("xbrl1:") and doc.xbrl_alternate:
+        import sec_facts
+        target=sec_facts.resolve_selection(doc,slice_id)
     if target is None:
         target = _resolve_row_slice(doc, slice_id)
     if target is None:

@@ -8,6 +8,7 @@ spoofing identity, rotating clients, or bypassing access controls.
 from __future__ import annotations
 
 import asyncio
+import os
 import json
 import re
 import threading
@@ -19,6 +20,9 @@ import aiohttp
 import http_identity
 from yarl import URL
 import python_inventory
+import release_catalog
+import case_catalog
+import nobel_catalog
 
 # Cache TTLs for slow-changing official index JSON files (in seconds).
 INDEX_CACHE_TTL_SECONDS = 3600.0
@@ -171,6 +175,7 @@ async def _fetch_json(
     accept: str = "application/json",
     cache_key: str | None = None,
     pace_sec: bool = False,
+    max_bytes: int = MAX_API_JSON_BYTES,
 ) -> Any | None:
     """Fetch bounded JSON from an official public endpoint with strict TLS and zero bypasses."""
     if _in_cooldown(adapter):
@@ -206,7 +211,7 @@ async def _fetch_json(
                 buf = bytearray()
                 async for chunk in resp.content.iter_chunked(65536):
                     buf.extend(chunk)
-                    if len(buf) > MAX_API_JSON_BYTES:
+                    if len(buf) > min(max_bytes, 6_500_000):
                         return None
                 data = json.loads(buf.decode(resp.charset or "utf-8", errors="replace"))
     except (aiohttp.ClientError, OSError, TimeoutError, ValueError):
@@ -928,6 +933,14 @@ async def resolve(
 ) -> tuple[list[Any], list[str]]:
     """Run only adapters matching explicit query intent; return (candidates, matched_adapter_names)."""
     tasks: list[tuple[str, Any]] = []
+    if os.environ.get("TRUSTSEARCH_NOBEL_CATALOG","0")=="1" and re.search(r"\bnobel\b",query,re.I):
+        tasks.append(("nobel",nobel_catalog.resolve(session,query,deadline=deadline,user_agent=user_agent,candidate_cls=candidate_cls,fetch_json=_fetch_json)))
+    if os.environ.get("TRUSTSEARCH_CASELAW","0")=="1" and case_catalog.CITE.search(query):
+        tasks.append(("caselaw",case_catalog.resolve(
+            session,query,deadline,user_agent,candidate_cls,_fetch_json)))
+    if os.environ.get("TRUSTSEARCH_RELEASE_CATALOG","0")=="1" and release_catalog.project_for(query):
+        tasks.append(("release_catalog",release_catalog.resolve(
+            session,query,deadline=deadline,user_agent=user_agent,candidate_cls=candidate_cls)))
     if _SEC_FORM_RE.search(query) or _SEC_CIK_RE.search(query):
         tasks.append(("sec", resolve_sec(
             session, query, deadline=deadline, user_agent=user_agent,
