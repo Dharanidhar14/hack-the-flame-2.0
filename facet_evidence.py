@@ -11,7 +11,7 @@ _GENERIC = set("what is are tell me about the a an overview describe explain inf
 _EXPLICIT = set("how why when where which compare versus vs before after current latest release history date version value default minimum maximum price pricing cost billing fee quota limit limits security encryption isolation performance memory timeout cpu configure install use error exception".split())
 _LABELS = {
     "finance": {"pricing","billing","costs","fees","rates"},
-    "engineering": {"limits","quotas","capacity","thresholds"},
+    "engineering": {"limits","limitations","quotas","capacity","thresholds"},
     "security": {"security","secure","encryption","isolation","compliance"},
 }
 _MONEY = re.compile(r"(?:[$€£]\s*\d|\b\d[\d.,]*\s*(?:USD|EUR|GBP)\b)",re.I)

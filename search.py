@@ -2599,6 +2599,14 @@ async def find(request: dict) -> dict:
                 off_leads=await vendor_catalog.resolve(
                     session,query,_safe_public_hint(hint),off_deadline,_search_user_agent(),Candidate)
                 if off_leads:off_used=["vendor_catalog"]
+            if (not catalog and not off_leads and hint and not max_age
+                    and "source" not in request and "account" not in request
+                    and not tavily.query_looks_private(query)
+                    and os.environ.get("TRUSTSEARCH_VENDOR_DIRECTORIES","0")=="1"):
+                import vendor_directories
+                off_leads=await vendor_directories.resolve(
+                    session,query,_safe_public_hint(hint),off_deadline,_search_user_agent(),Candidate)
+                if off_leads:off_used=["vendor_directories"]
             if (not catalog and not off_leads and not hint and not max_age
                     and "source" not in request and "account" not in request
                     and not tavily.query_looks_private(query)
