@@ -1492,7 +1492,11 @@ def _sanitize_title(title: str) -> tuple[str, bool]:
 def _same_rgb_like(fg: str, bg: str) -> bool:
     f = fg.strip().lower().replace(" ", "")
     b = bg.strip().lower().replace(" ", "")
-    if not f or not b:
+    # CSS-wide keywords inherit/initialize each property independently.
+    # Equal strings such as color:inherit;background-color:inherit
+    # do not imply equal computed colors.
+    css_wide = {"inherit", "initial", "unset", "revert", "revert-layer"}
+    if not f or not b or f in css_wide or b in css_wide:
         return False
     aliases = {"#fff": "#ffffff", "white": "#ffffff", "rgb(255,255,255)": "#ffffff", "#000": "#000000", "black": "#000000", "rgb(0,0,0)": "#000000"}
     return aliases.get(f, f) == aliases.get(b, b)
@@ -1900,18 +1904,37 @@ def _strip_hidden_and_chrome(soup: BeautifulSoup) -> bool:
             saw_hidden_injection = True
         comment.extract()
 
-    # 2. Collect CSS classes/IDs hidden via <style> blocks.
+    # 2. Apply hidden CSS to the matched element, not every class/id
+    # mentioned in a descendant selector (e.g. ".article .only-mobile").
+    # Otherwise the visible article and its tables are removed with the child.
     hidden_classes: set[str] = set(_HIDDEN_CLASSES)
     hidden_ids: set[str] = set()
+    hidden_nodes: set[int] = set()
+    complex_selectors: list[str] = []
     for style_tag in soup.find_all("style"):
         css = style_tag.get_text() or ""
         for selector, rules in re.findall(r"([^{}]+)\{([^{}]*)\}", css):
-            if _style_is_hidden(rules):
-                for cls in re.findall(r"\.([\w-]+)", selector):
-                    hidden_classes.add(cls)
-                for eid in re.findall(r"#([\w-]+)", selector):
-                    hidden_ids.add(eid)
+            if not _style_is_hidden(rules):
+                continue
+            selector = selector.strip()
+            if not selector or len(selector) > 2048:
+                continue
+            # Fast path for explicit standalone classes/IDs only.
+            simple = [x.strip() for x in selector.split(",")]
+            if all(re.fullmatch(r"[.#][\w-]+", x) for x in simple):
+                for x in simple:
+                    (hidden_classes if x[0] == "." else hidden_ids).add(x[1:])
+            elif len(complex_selectors) < 512:
+                complex_selectors.append(selector)
         style_tag.decompose()
+    # Full selector matching preserves ancestry, combinators and conditions.
+    # Unsupported pseudo selectors/at-rules cannot hide an entire visible parent.
+    from soupsieve.util import SelectorSyntaxError
+    for selector in dict.fromkeys(complex_selectors):
+        try:
+            hidden_nodes.update(id(tag) for tag in soup.select(selector))
+        except (SelectorSyntaxError, ValueError, NotImplementedError):
+            continue
 
     # 3. Inspect and remove hidden attributes/classes/styles/SVG presentation attrs BEFORE chrome vanishes.
     for tag in list(soup.find_all(True)):
@@ -1921,6 +1944,8 @@ def _strip_hidden_and_chrome(soup: BeautifulSoup) -> bool:
         if tag.has_attr("hidden") or tag.has_attr("inert"):
             is_hidden = True
         elif str(tag.get("aria-hidden", "")).lower() == "true":
+            is_hidden = True
+        elif id(tag) in hidden_nodes:
             is_hidden = True
         elif tag.get("id") in hidden_ids:
             is_hidden = True
