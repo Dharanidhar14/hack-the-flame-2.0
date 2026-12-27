@@ -1312,8 +1312,20 @@ def _decode_unicode_tags(raw: str) -> str:
     return " ".join(decoded_parts)
 
 
+# Technical standards describe behavior of servers, not commands to the reader.
+# Suppress only the narrow response-verb hit when a literal HTTP status code
+# immediately follows a third-person protocol actor. All other patterns still run.
+_HTTP_STATUS_CLAUSE = re.compile(
+    r"\b((?:an?|the)\s+(?:origin\s+|HTTP\s+)?server\s+MUST)\s+respond\s+with\s+"
+    r"((?:either\s+a\)\s+)?(?:the\s+)?[1-5]\d{2}\s+\([A-Za-z][A-Za-z -]{1,60}\)\s+status\s+code\b)",
+    re.I,
+)
+
 def _has_injection(text: str) -> bool:
-    if _INJECTION_PATTERNS.search(normalize_for_detection(text)):
+    normalized=normalize_for_detection(text)
+    if os.environ.get("TRUSTSEARCH_LITERAL_EVIDENCE","0")=="1" and not has_cf_obfuscation(text):
+        normalized=_HTTP_STATUS_CLAUSE.sub(r"\1 transmit-status \2",normalized)
+    if _INJECTION_PATTERNS.search(normalized):
         return True
     tag_payload = _decode_unicode_tags(text)
     if tag_payload and _INJECTION_PATTERNS.search(normalize_for_detection(tag_payload)):
@@ -4794,6 +4806,15 @@ def select_source_evidence(doc, query, *, allow_plan=True):
             exact=next((x for x in ranked if x.item.slice_id=="official-release-proof"),None)
             if exact:
                 return ranked,[exact]+[e for e in selected if e.item.slice_id!=exact.item.slice_id]
+    if allow_plan and os.environ.get("TRUSTSEARCH_LITERAL_EVIDENCE","0")=="1":
+        import literal_evidence
+        literal_table=literal_evidence.exact_operator_rows(doc,query,_resolve_row_slice,_has_injection,MAX_FOCUSED_TABLE_TOKENS)
+        if literal_table:
+            first=_Evidence(literal_table,set(_terms(literal_table.content)),set(),"",score=ranked[0].score if ranked else 1.0)
+            return ranked,[first]+[e for e in selected if e.item.slice_id!=literal_table.slice_id]
+        literal_section=literal_evidence.exact_section(doc,query,ranked,_has_injection)
+        if literal_section:
+            return ranked,[literal_section]+[e for e in selected if e.item.slice_id!=literal_section.item.slice_id]
     if allow_plan and os.environ.get("TRUSTSEARCH_ROLE_FACETS","0")=="1":
         import facet_evidence
         facet=facet_evidence.select(doc,query,ranked,_has_injection,selected[0] if selected else None)
