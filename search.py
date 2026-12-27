@@ -2871,6 +2871,32 @@ async def find(request: dict) -> dict:
                 off_leads=await git_catalog.resolve(
                     session,query,off_deadline,_search_user_agent(),Candidate)
                 if off_leads:off_used=["git_catalog"]
+            if (not catalog and not off_leads and not hint and not max_age
+                    and "source" not in request and "account" not in request
+                    and not tavily.query_looks_private(query)
+                    and os.environ.get("TRUSTSEARCH_PUBLIC_DB_INDEX","0")=="1"):
+                import db_catalog
+                brand=db_catalog.product(query)
+                if brand and off_deadline-time.monotonic()>.5:
+                    try:
+                        rows=db_catalog.cached(brand)
+                        if not rows:
+                            index=db_catalog.INDEX[brand]
+                            if download is _ORIG_DOWNLOAD:
+                                final,raw,truncated=await _download_ex(session,index,
+                                    timeout_seconds=min(2.5,off_deadline-time.monotonic()),no_redirect=True)
+                            else:
+                                async with asyncio.timeout(max(.1,off_deadline-time.monotonic())):
+                                    final,raw=await download(session,index,None)
+                                truncated=False
+                            if final==index and not truncated:
+                                rows=await asyncio.wait_for(asyncio.to_thread(db_catalog.parse,brand,raw),
+                                    timeout=max(.1,off_deadline-time.monotonic()))
+                                db_catalog.remember(brand,rows)
+                        off_leads=[Candidate(url,title) for url,title,_ in db_catalog.select(query,rows)]
+                        if off_leads:off_used=["db_catalog"]
+                    except (TimeoutError,aiohttp.ClientError,_AccessDeniedError,OSError,ValueError,LookupError):
+                        pass
             # Verify official candidates first; do NOT stop early if they lack substantive evidence.
             official_sufficient = False
             if off_leads:
@@ -2946,7 +2972,7 @@ async def find(request: dict) -> dict:
                             return {"results": recovered}
                     off_leads = verified_leads
                     official_sufficient = len(off_leads) == len(catalog)
-                elif len(names) == 2:
+                elif len(names) == 2 or off_used==["db_catalog"]:
                     official_sufficient = False
                 else:
                     official_sufficient = _official_covers_request(
