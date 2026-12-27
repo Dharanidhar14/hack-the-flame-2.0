@@ -1211,8 +1211,9 @@ def _uncovered_clause_query(
             # If the hinted primary call missed or drifted, fall back to the original query.
             if hint_used:
                 return query
-            if not words(safe_hint) <= words(query):
-                return f"{query} {safe_hint}"
+            hinted = f"{query} {safe_hint}"
+            if not words(safe_hint) <= words(query) and len(hinted.strip()) <= _TAVILY_MAX_QUERY_LEN:
+                return hinted
     clauses = _extract_coverage_clauses(query)
     if len(clauses) >= 2 and leads:
         for clause_q, clause_terms in clauses:
@@ -1228,8 +1229,9 @@ def _uncovered_clause_query(
         alt_q = relaxed_query(query, {q_norm})
         if alt_q:
             return alt_q
-        if safe_hint and not words(safe_hint) <= words(query):
-            return f"{query} {safe_hint}"
+        hinted = f"{query} {safe_hint}"
+        if safe_hint and not words(safe_hint) <= words(query) and len(hinted.strip()) <= _TAVILY_MAX_QUERY_LEN:
+            return hinted
     return ""
 
 
@@ -1378,6 +1380,37 @@ async def _run_query_batch(
     return pools, errors, saw_empty
 
 
+_TAVILY_MAX_QUERY_LEN = 400
+_TWO_PART_SUFFIXES = frozenset({
+    "co.uk", "gov.uk", "ac.uk", "org.uk", "me.uk",
+    "com.au", "net.au", "org.au", "gov.au", "edu.au",
+    "co.jp", "ne.jp", "or.jp", "go.jp", "ac.jp",
+    "co.in", "gov.in", "ac.in", "org.in", "net.in",
+    "co.nz", "com.br", "com.mx", "com.sg", "co.za",
+})
+_GENERIC_HOST_LABELS = frozenset({
+    "platform", "cloud", "pricing", "billing", "limits", "isolation", "security",
+    "privacy", "portal", "status", "login", "auth", "account", "accounts", "docs",
+    "doc", "developer", "developers", "dev", "api", "app", "apps", "web", "www",
+    "mail", "cdn", "blog", "news", "forum", "wiki", "data", "search", "help",
+    "support", "store", "shop", "home", "page", "info", "tech", "finance",
+    "engineering", "legal", "global", "online", "hub", "center", "centre",
+    "network", "service", "services", "system", "systems", "group", "foundation",
+    "review", "reviews", "analytics", "guide", "guides", "learn", "resource",
+    "resources", "archive", "archives", "demo", "test", "example", "localhost",
+})
+
+
+def _registrable_label(host: str) -> str:
+    """Return only the registrable domain label, never attacker-controlled subdomains."""
+    parts = [p for p in (host or "").lower().strip(".").split(".") if p]
+    if len(parts) < 2:
+        return parts[0] if parts else ""
+    if len(parts) >= 3 and ".".join(parts[-2:]) in _TWO_PART_SUFFIXES:
+        return parts[-3]
+    return parts[-2]
+
+
 async def discover_public(
     query: str,
     hint: str,
@@ -1387,6 +1420,7 @@ async def discover_public(
     official_leads: list[Candidate] | None = None,
     official_sources: int = 0,
     prefer_advanced: bool = False,
+    allow_tavily: bool = True,
 ) -> list[Candidate]:
     now = time.monotonic()
     disc_deadline = now + DISCOVERY_BUDGET_SECONDS if deadline is None else min(deadline, now + DISCOVERY_BUDGET_SECONDS)
@@ -1405,10 +1439,15 @@ async def discover_public(
     # 1. Optional Tavily primary discovery (explicit opt-in + API key + credit guard + public-only).
     tavily_leads: list[Candidate] = []
     safe_hint = _safe_public_hint(hint)
-    if session is not None and tavily.is_enabled():
+    if session is not None and allow_tavily and tavily.is_enabled():
         tav_deadline = min(disc_deadline, time.monotonic() + 4.5)
-        hint_used_on_primary = bool(safe_hint and not words(safe_hint) <= words(query))
-        primary_q = f"{query} {safe_hint}" if hint_used_on_primary else query
+        hinted_candidate = f"{query.strip()} {safe_hint}" if safe_hint else ""
+        hint_used_on_primary = bool(
+            safe_hint
+            and not words(safe_hint) <= words(query)
+            and len(hinted_candidate) <= _TAVILY_MAX_QUERY_LEN
+        )
+        primary_q = hinted_candidate if hint_used_on_primary else query
         tavily_attempted += 1
         t_resp = await tavily.search(
             session,
@@ -1704,10 +1743,21 @@ class Topic:
 
 
 def host_match(url: URL, topic: Topic) -> bool:
-    labels = set(url.host.split(".")[:-1]) - {"www", "docs", "support", "blog", "developer", "api"}
+    reg = _registrable_label(url.host or "")
+    norm = reg.replace("-", "")
+    if len(norm) < 3 or reg in _GENERIC_HOST_LABELS or norm in _GENERIC_HOST_LABELS or reg in _GENERIC_ANCHORS:
+        return False
     if topic.brands:
-        return any(label.replace("-", "") in topic.brands for label in labels)
-    return bool(labels & topic.terms)
+        safe_brands = {
+            b for b in topic.brands
+            if len(b) >= 3 and b not in _GENERIC_HOST_LABELS and b not in _GENERIC_ANCHORS
+        }
+        return norm in safe_brands
+    safe_terms = {
+        t for t in topic.terms
+        if len(t) >= 3 and t not in _GENERIC_HOST_LABELS and t not in _GENERIC_ANCHORS
+    }
+    return reg in safe_terms
 
 
 def priority(item: Candidate, topic: Topic, role: set[str], query: str = "") -> float:
@@ -1983,28 +2033,33 @@ def order_results(query: str, topic: Topic, ranked: list[tuple[float, dict, Page
         if version and page and not replaced:
             newest[series] = max(newest.get(series, ()), version)
         target = page.final_url if page and page.final_url else hit["url"]
-        eligible.append((score, hit, requested, replaced, series, version, target, historical_release))
+        verified_body = bool(page and page.passages) and not any(m in hit["why"] for m in _UNVERIFIED_WHY)
+        eligible.append((score, hit, requested, replaced, series, version, target, historical_release, verified_body))
 
     results = []
-    for score, hit, requested, replaced, series, version, target, historical_release in eligible:
+    for score, hit, requested, replaced, series, version, target, historical_release, verified_body in eligible:
         older = version < newest.get(series, ())
         if older and not replaced:
             hit["why"] = "Older version. " + hit["why"]
         stale = (older or replaced) and not (history or requested)
-        results.append(((not stale, historical_release, score), hit, target))
+        results.append(((not stale, historical_release, score), hit, target, verified_body))
     results.sort(key=lambda pair: pair[0], reverse=True)
     unique = {}
     for pair in results:
-        _, hit, target = pair
+        _, hit, target, _ = pair
         key = source_key(URL(target))
         if key not in unique:
             unique[key] = pair
     ordered = list(unique.values())
     # For multi-entity queries, prevent duplicate/secondary pages for one entity from
-    # crowding a verified source for another requested entity out of top-3.
+    # crowding a verified-body source for another requested entity out of top-3.
     if len(topic.entities) >= 2 and len(ordered) >= 4:
         selected = [ordered[0]]
-        covered_ents = set(topic.matched_entities(f"{ordered[0][1]['title']} {ordered[0][1]['why']}"))
+        covered_ents = (
+            set(topic.matched_entities(f"{ordered[0][1]['title']} {ordered[0][1]['why']}"))
+            if ordered[0][3]
+            else set()
+        )
         top_score = ordered[0][0][2]
         remaining_items = ordered[1:]
         while len(selected) < 3 and remaining_items and len(covered_ents) < len(topic.entities):
@@ -2012,7 +2067,7 @@ def order_results(query: str, topic: Topic, ranked: list[tuple[float, dict, Page
             for idx, item in enumerate(remaining_items):
                 if item[0][0] != ordered[0][0][0] or item[0][2] < top_score * 0.55:
                     continue
-                if any(m in item[1]["why"] for m in _UNVERIFIED_WHY):
+                if not item[3]:
                     continue
                 ents = topic.matched_entities(f"{item[1]['title']} {item[1]['why']}")
                 if ents - covered_ents:
@@ -2023,7 +2078,7 @@ def order_results(query: str, topic: Topic, ranked: list[tuple[float, dict, Page
                 break
             selected.append(remaining_items.pop(pick_idx))
         ordered = selected + remaining_items
-    return [hit for _, hit, _ in ordered[:10]]
+    return [hit for _, hit, _, _ in ordered[:10]]
 
 
 _ORIG_DOWNLOAD = download
@@ -2394,6 +2449,8 @@ async def find(request: dict) -> dict:
                         extra_kw["official_leads"] = off_leads
                     if "official_sources" in sig_params:
                         extra_kw["official_sources"] = len(off_used)
+                    if "allow_tavily" in sig_params and ("source" in request or "account" in request):
+                        extra_kw["allow_tavily"] = False
                     if ("prefer_advanced" in sig_params and tavily.advanced_enabled()
                             and "source" not in request and "account" not in request):
                         extra_kw["prefer_advanced"] = True
