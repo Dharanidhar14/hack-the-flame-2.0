@@ -4838,6 +4838,12 @@ def select_source_evidence(doc, query, *, allow_plan=True, role_facet=None):
     """
     ranked = _evidence(doc.slices + _focused_table_slices(doc, query), query)
     selected = _select_evidence(_prefer_focused(ranked, doc), query)
+    if allow_plan and os.environ.get("TRUSTSEARCH_IANA_REGISTRY","0")=="1":
+        import registry_catalog
+        row=registry_catalog.select_rows(doc,query,_resolve_row_slice,_has_injection,MAX_FOCUSED_TABLE_TOKENS)
+        if row:
+            first=_Evidence(row,set(_terms(row.content)),set(),"",score=ranked[0].score if ranked else 1.0)
+            return ranked,[first]+[e for e in selected if e.item.slice_id!=row.slice_id]
     if allow_plan and os.environ.get("TRUSTSEARCH_EXACT_PUBLIC_MANUAL","0")=="1":
         import manual_catalog
         manual=manual_catalog.select_sqlite(doc,query,ranked,_has_injection)

@@ -2779,6 +2779,49 @@ async def find(request: dict) -> dict:
                                         "trust":source_trust(URL(address),title,True),"why":body}]}
                     except (TimeoutError,aiohttp.ClientError,_AccessDeniedError,OSError,ValueError,LookupError):
                         pass
+            if (os.environ.get("TRUSTSEARCH_IANA_REGISTRY","0")=="1"
+                    and "account" not in request and "source" not in request
+                    and not role and not max_age and not tavily.query_looks_private(query)):
+                import registry_catalog
+                if registry_catalog.wanted(query) and deadline-time.monotonic()>4:
+                    end=min(deadline-2.0,time.monotonic()+8.0)
+                    try:
+                        rows=registry_catalog.cached_rows()
+                        if not rows:
+                            if download is _ORIG_DOWNLOAD:
+                                final,index_html,truncated=await _download_ex(session,registry_catalog.INDEX,
+                                    timeout_seconds=max(.5,min(3.0,end-time.monotonic())),no_redirect=True)
+                            else:
+                                final,index_html=await download(session,registry_catalog.INDEX,None)
+                                truncated=False
+                            if final==registry_catalog.INDEX and not truncated:
+                                rows=await asyncio.to_thread(registry_catalog.parse_index,index_html)
+                                registry_catalog.remember_rows(rows)
+                        for address,label in registry_catalog.select(query,rows):
+                            if end-time.monotonic()<.6:break
+                            if download is _ORIG_DOWNLOAD:
+                                final,html,truncated=await _download_ex(session,address,
+                                    timeout_seconds=max(.5,end-time.monotonic()))
+                            else:
+                                final,html=await download(session,address,None)
+                                truncated=False
+                            remain=end-time.monotonic()
+                            if (not truncated and registry_catalog.registry_path(final)==registry_catalog.registry_path(address)
+                                    and remain>.3):
+                                proof=await asyncio.wait_for(asyncio.to_thread(registry_catalog.proof,
+                                    final,html,query),timeout=remain)
+                                if proof:
+                                    import extract
+                                    doc,body=proof
+                                    title=doc.page_title or label
+                                    if not (_has_injection(title) or INSTRUCTION.search(title) or INSTRUCTION.search(body)):
+                                        extract._cache_put((final,extract._auth_fingerprint(None)),doc)
+                                        diagnostics.search_outcome(reason="ok",official_hits=1,official_sources=1)
+                                        diagnostics.retrieval(1,1,1)
+                                        return {"results":[{"url":final,"title":title[:150],"date":doc.date,
+                                            "trust":source_trust(URL(final),title,True),"why":body}]}
+                    except (TimeoutError,aiohttp.ClientError,_AccessDeniedError,OSError,ValueError,LookupError):
+                        pass
             off_deadline = min(deadline - 5.0, time.monotonic() + 4.5)
             names = () if "account" in request or "source" in request else api_catalog.symbols(query)
             catalog = await api_catalog.lookup(session, names, off_deadline, _search_user_agent())
