@@ -2591,6 +2591,14 @@ async def find(request: dict) -> dict:
                     as_date_fn=as_date,
                     candidate_cls=Candidate,
                 )
+            if (not catalog and not off_leads and hint and not max_age
+                    and "source" not in request and "account" not in request
+                    and not tavily.query_looks_private(query)
+                    and os.environ.get("TRUSTSEARCH_VENDOR_CATALOG","0")=="1"):
+                import vendor_catalog
+                off_leads=await vendor_catalog.resolve(
+                    session,query,_safe_public_hint(hint),off_deadline,_search_user_agent(),Candidate)
+                if off_leads:off_used=["vendor_catalog"]
             # Verify official candidates first; do NOT stop early if they lack substantive evidence.
             official_sufficient = False
             if off_leads:

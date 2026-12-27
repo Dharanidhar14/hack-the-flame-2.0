@@ -56,7 +56,7 @@ def strength(facet, text, heading="", table=False):
         concrete=bool(_MEASURE.search(text) or re.search(r"\b(?:maximum|limit|quota)\b[^\n]{0,75}\b\d[\d,.]*\b", text,re.I))
         return (4 if concrete and _LIMIT.search(heading+" "+text) else 0)+(1 if concrete and table else 0)
     if facet=="security":
-        return (4 + int(bool(re.search(r"\b(?:encrypted|isolated|authenticated) (?:at rest|in transit|by default|automatically)\b",text,re.I)))) if _ASSURANCE.search(text) else 0
+        return (4 + int(bool(re.search(r"\b(?:encrypted|isolated|authenticated) (?:at rest|in transit|by default|automatically)\b",text,re.I)))) if (_ASSURANCE.search(text) or re.search(r"\b(?:choose to allow or prevent|comes with built-in security)\b",text,re.I)) else 0
     return 0
 
 
@@ -75,10 +75,6 @@ def select(doc,query,ranked,has_injection,first=None):
         body="\n".join(x for x in s.content.splitlines() if not x.startswith("#"))
         return strength(facet,body,s.title,s.kind=="table")
     if first and evidence_points(first.item)>=3:
-        return None
-    if facet=="security" and first and first.item.title.casefold()!=doc.page_title.casefold() and not (words(first.item.title)&{"overview","introduction"}):
-        # Only replace front matter. Other specialized security sections may
-        # already contain a useful control which a broad query did not name.
         return None
     choices=[]
     for e in ranked:
