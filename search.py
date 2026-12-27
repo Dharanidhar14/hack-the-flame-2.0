@@ -360,6 +360,7 @@ class Page:
     catalog_passages: list[Passage] = field(default_factory=list)
     published_month: date | None = None
     resolved_release: tuple[str, date] | None = None
+    role_links: list[Candidate] = field(default_factory=list)
 
 
 def public_socket(address):
@@ -1401,6 +1402,127 @@ _GENERIC_HOST_LABELS = frozenset({
 })
 
 
+def _registrable_domain(host: str) -> str:
+    """Return the registrable domain (e.g. 'stripe.com', 'bbc.co.uk'), never subdomains."""
+    parts = [p for p in (host or "").lower().strip(".").split(".") if p]
+    if len(parts) < 2:
+        return ""
+    if len(parts) >= 3 and ".".join(parts[-2:]) in _TWO_PART_SUFFIXES:
+        return ".".join(parts[-3:])
+    return ".".join(parts[-2:])
+
+
+def _same_registrable_domain(base_url: URL | str, target_url: URL | str) -> bool:
+    u1 = base_url if isinstance(base_url, URL) else URL(base_url)
+    u2 = target_url if isinstance(target_url, URL) else URL(target_url)
+    if u1.scheme != "https" or u2.scheme != "https":
+        return False
+    h1 = (u1.host or "").lower().rstrip(".")
+    h2 = (u2.host or "").lower().rstrip(".")
+    reg1 = _registrable_domain(h1)
+    reg2 = _registrable_domain(h2)
+    if not reg1 or reg1 != reg2:
+        return False
+    label = _registrable_label(h1)
+    if len(label.replace("-", "")) < 3 or label in _GENERIC_HOST_LABELS:
+        return False
+    return (h2 == reg1 or h2.endswith("." + reg1))
+
+
+_POINTER_STUB_RE = re.compile(
+    r"^\s*(?:see|refer\s+to|visit|check|read|view|go\s+to|learn\s+more(?:\s+at|\s+about)?)\b"
+    r".{1,120}\b(?:for\s+(?:more\s+)?(?:information|details)|documentation|page|pricing|limits?|security)\.?$",
+    re.I,
+)
+_ROLE_LINK_SPEC = {
+    "pricing": (
+        re.compile(r"(?:^|/)(?:pricing|plans?|billing|fees?|cost)(?:/|$|-)", re.I),
+        re.compile(r"\b(?:pricing|plans?|billing|fees?|costs?)\b", re.I),
+        re.compile(r"(?:^|/)(?:pricing|plans?|billing)(?:/|$)", re.I),
+    ),
+    "limits": (
+        re.compile(r"(?:^|/)(?:rate[-_]?limits?|limits?|quotas?|usage[-_]?limits?|api[-_]?limits?|compute(?:-and-disk)?|scaling|docs?)(?:/|$|-)", re.I),
+        re.compile(r"\b(?:rate\s+limits?|api\s+limits?|limits?|quotas?|usage\s+limits?|compute|documentation|docs)\b", re.I),
+        re.compile(r"(?:^|/)(?:rate[-_]?limits?|limits?|quotas?|usage[-_]?limits?|api[-_]?limits?)(?:/|$|-)", re.I),
+    ),
+    "isolation": (
+        re.compile(r"(?:^|/)(?:security|trust|compliance|isolation|encryption|privacy)(?:/|$|-)", re.I),
+        re.compile(r"\b(?:security|trust|compliance|isolation|encryption|privacy)\b", re.I),
+        re.compile(r"(?:^|/)(?:security|trust|isolation)(?:/|$)", re.I),
+    ),
+}
+_ASSET_EXT_RE = re.compile(r"\.(?:png|jpe?g|gif|svg|webp|ico|css|js|json|xml|zip|gz|pdf|woff2?)(?:$|\?)", re.I)
+
+
+def _extract_role_links(html: str, base_url: str, hint: str, *, limit: int = 2) -> list[Candidate]:
+    """Extract up to `limit` visible, same-registrable-domain HTTPS role links from fetched HTML."""
+    safe_hint = _safe_public_hint(hint)
+    if not safe_hint or safe_hint not in _ROLE_LINK_SPEC or not html:
+        return []
+    try:
+        base = web_url(base_url)
+    except (ValueError, UnicodeError):
+        return []
+    if base.scheme != "https":
+        return []
+    path_re, text_re, strong_re = _ROLE_LINK_SPEC[safe_hint]
+    soup = BeautifulSoup(html[:MAX_HTML_PREVIEW_BYTES], "lxml")
+    # Strip hidden/executable containers so injected hidden links can never be followed.
+    for bad in soup.select("script, noscript, template, svg, iframe, form, [hidden], [inert], [aria-hidden=true i]"):
+        bad.decompose()
+    scored: list[tuple[int, int, URL, Candidate]] = []
+    seen: set[URL] = {source_key(base)}
+    seq = 0
+    for link in soup.find_all("a", href=True, limit=400):
+        style = re.sub(r"\s+", "", str(link.get("style") or ""))
+        if style and HIDDEN.search(style):
+            continue
+        raw_href = str(link.get("href") or "").strip()
+        if not raw_href or raw_href.startswith(("#", "mailto:", "javascript:", "tel:")):
+            continue
+        try:
+            addr = urljoin(str(base), raw_href)
+            target = web_url(addr)
+        except (ValueError, UnicodeError):
+            continue
+        if target.scheme != "https" or not _same_registrable_domain(base, target):
+            continue
+        if _ASSET_EXT_RE.search(target.path) or (target.path in {"", "/"} and not target.query):
+            continue
+        key = source_key(target)
+        if key in seen:
+            continue
+        anchor = clean(_listing_text(link, 120))
+        if INSTRUCTION.search(anchor) or _has_injection(anchor) or INSTRUCTION.search(unquote(target.path)):
+            continue
+        p_hit = bool(path_re.search(target.path))
+        t_hit = bool(anchor and text_re.search(anchor))
+        s_hit = bool(strong_re.search(target.path))
+        if not (p_hit or t_hit):
+            continue
+        seen.add(key)
+        seq += 1
+        pts = (4 if s_hit else 0) + (2 if p_hit else 0) + (2 if t_hit else 0)
+        # Prefer shorter canonical docs/product paths over deep blog posts.
+        depth = len([seg for seg in target.path.split("/") if seg])
+        pts -= max(0, depth - 3)
+        scored.append((pts, -seq, key, Candidate(str(target), (anchor or target.host)[:150])))
+    scored.sort(key=lambda item: (item[0], item[1]), reverse=True)
+    return [item[3] for item in scored[:limit]]
+
+
+def _page_has_substantive_role_evidence(page: Page | None, role: set[str], topic: "Topic") -> bool:
+    if not page or not role:
+        return False
+    for p in page.passages:
+        if _POINTER_STUB_RE.search(p.text):
+            continue
+        local = topic_words(p.text) | topic_words(p.heading) | topic_words(p.columns or "")
+        if (role & local) and (topic.terms & local or topic.terms <= topic_words(page.title)):
+            return True
+    return False
+
+
 def _registrable_label(host: str) -> str:
     """Return only the registrable domain label, never attacker-controlled subdomains."""
     parts = [p for p in (host or "").lower().strip(".").split(".") if p]
@@ -1863,7 +1985,8 @@ def rank(candidate: Candidate, page: Page | None, topic: Topic, role: set[str],
         tokens = topic_words(text)
         local = tokens | topic_words(passage.heading) | topic_words(passage.columns or "")
         matched = terms & local
-        role_hits = len(role & local)
+        is_pointer = bool(_POINTER_STUB_RE.search(text))
+        role_hits = 0 if is_pointer else len(role & local)
         numeric = bool(re.search(r"\d", text))
         non_year_num = _has_non_year_number(text)
         if not matched and not (role_hits and terms <= context):
@@ -1907,7 +2030,11 @@ def rank(candidate: Candidate, page: Page | None, topic: Topic, role: set[str],
     if primary:
         trust = min(1.0, round(trust + 0.2, 2))
     evidence = best.context if best else ""
-    passage_role_hits = len(role & best_terms) if best else 0
+    passage_role_hits = (
+        len(role & best_terms)
+        if (best and not _POINTER_STUB_RE.search(best.text))
+        else 0
+    )
     title_only_role_hits = len(role & (context - best_terms)) if role else 0
     num_bonus = 0.0
     if best:
@@ -2098,7 +2225,14 @@ def order_results(query: str, topic: Topic, ranked: list[tuple[float, dict, Page
 _ORIG_DOWNLOAD = download
 
 
-async def fetch_page(session, candidate: Candidate, account, *, deadline: float | None = None) -> Page | None:
+async def fetch_page(
+    session,
+    candidate: Candidate,
+    account,
+    *,
+    deadline: float | None = None,
+    role_hint: str = "",
+) -> Page | None:
     try:
         remaining = None if deadline is None else max(0.5, deadline - time.monotonic())
         if download is _ORIG_DOWNLOAD:
@@ -2115,6 +2249,8 @@ async def fetch_page(session, candidate: Candidate, account, *, deadline: float 
         page = await asyncio.to_thread(read_page, html)
         page.final_url = address
         page.truncated = truncated
+        if role_hint and account is None:
+            page.role_links = await asyncio.to_thread(_extract_role_links, html, address, role_hint)
         return page
     except (_AccessDeniedError, aiohttp.ClientError, OSError, ValueError, LookupError):
         return None
@@ -2526,13 +2662,89 @@ async def find(request: dict) -> dict:
             else:
                 fetch_indices.append(idx)
                 to_fetch.append(lead)
+        safe_role_hint = (
+            _safe_public_hint(hint)
+            if (not source and "account" not in request and not tavily.query_looks_private(query))
+            else ""
+        )
         if to_fetch:
             fetched = await asyncio.gather(*(
-                fetch_page(session, lead, account if URL(lead.url).origin() == site else None, deadline=page_deadline)
+                fetch_page(
+                    session,
+                    lead,
+                    account if URL(lead.url).origin() == site else None,
+                    deadline=page_deadline,
+                    role_hint=safe_role_hint if (not source and "account" not in request and host_match(URL(lead.url), topic)) else "",
+                )
                 for lead in to_fetch
             ))
             for idx, page in zip(fetch_indices, fetched):
                 pages[idx] = page
+
+        # Bounded follow-verified-official-links lens (<=2 same-registrable-domain HTTPS links,
+        # public generic role queries only, strictly inside existing deadline and 14-fetch cap).
+        if (
+            safe_role_hint
+            and not source
+            and "account" not in request
+            and not tavily.query_looks_private(query)
+            and (deadline - time.monotonic()) >= 1.5
+        ):
+            fetched_keys = {source_key(URL(l.url)) for l in leads}
+            for p in pages:
+                if p and p.final_url:
+                    fetched_keys.add(source_key(URL(p.final_url)))
+            has_role_ev = any(
+                p is not None
+                and _page_has_substantive_role_evidence(p, role, topic)
+                and host_match(URL(p.final_url or l.url), topic)
+                for l, p in zip(leads, pages)
+            )
+            if not has_role_ev:
+                follow_pairs: list[tuple[URL, Candidate]] = []
+                for l, p in zip(leads, pages):
+                    if not p or not p.role_links or not p.final_url:
+                        continue
+                    try:
+                        parent_url = web_url(p.final_url)
+                        lead_url = web_url(l.url)
+                    except (ValueError, UnicodeError):
+                        continue
+                    if not (host_match(lead_url, topic) and _same_registrable_domain(lead_url, parent_url)):
+                        continue
+                    for cand in p.role_links:
+                        try:
+                            cu = web_url(cand.url)
+                        except (ValueError, UnicodeError):
+                            continue
+                        ck = source_key(cu)
+                        if ck in fetched_keys or not _same_registrable_domain(parent_url, cu):
+                            continue
+                        fetched_keys.add(ck)
+                        follow_pairs.append((parent_url, cand))
+                        if len(follow_pairs) >= 2:
+                            break
+                    if len(follow_pairs) >= 2:
+                        break
+                if follow_pairs:
+                    follow_deadline = max(time.monotonic() + 0.5, deadline - 1.5)
+                    follow_pages = await asyncio.gather(*(
+                        fetch_page(session, cand, None, deadline=follow_deadline)
+                        for _, cand in follow_pairs
+                    ))
+                    for (parent_url, cand), fp in zip(follow_pairs, follow_pages):
+                        if not fp or not fp.final_url:
+                            continue
+                        try:
+                            fu = web_url(fp.final_url)
+                        except (ValueError, UnicodeError):
+                            continue
+                        # Discard if redirected off the verified first-party registrable domain or downgraded to HTTP.
+                        if fu.scheme != "https" or not _same_registrable_domain(parent_url, fu):
+                            continue
+                        leads.append(cand)
+                        pages.append(fp)
+                        candidate_count += 1
 
     diagnostics.retrieval(candidate_count, len(leads), sum(page is not None for page in pages))
     # Keep the event loop responsive to the server deadline on long documents.
