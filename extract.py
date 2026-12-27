@@ -4272,6 +4272,27 @@ def _evidence(slices: list[SliceData], query: str) -> list[_Evidence]:
         )
         length = 2.2 / (1 + 1.2 * (0.65 + 0.35 * sl.tokens / mean))
         score = weight * length + 2 * len(evidence.hits) / len(terms)
+        # Bibliographic front matter or a bare cross-reference does not answer
+        # a substantive question merely by repeating the document identifier.
+        # Keep metadata available and ranked normally when explicitly requested.
+        if sl.kind == "section" and not code_symbols and len(terms) >= 3:
+            metadata_request = bool(re.search(
+                r"\b(?:published|publication|author|authors|editor|editors|issn|isbn|doi|obsoletes|updates|category|status|date|copyright|citation|reference)\b",
+                query, re.I))
+            lines = [line.strip() for line in sl.content.splitlines()
+                     if line.strip() and not line.startswith(("##", "[Provenance:", "[quarantined"))]
+            bibliographic = re.compile(
+                r"^(?:stream|rfc|std|document(?: number| identifier)?|obsoletes|updates|category|published(?: specification)?|publication(?: date)?|issn|isbn|doi|authors?|editors?|copyright|references?)\s*:{1,2}", re.I)
+            meta_count = sum(bool(bibliographic.match(line)) for line in lines)
+            if not metadata_request and lines and meta_count >= 1 and meta_count == len(lines):
+                score *= 0.18
+            heading = re.sub(r"^\s*\d+(?:\.\d+)*\.?\s+", "", sl.title)
+            words = _terms(heading)
+            if (2 <= len(words) <= 7 and len(set(words)) >= 2
+                    and set(words) <= non_year and " " + " ".join(words) + " " in query_text
+                    and heading.casefold() not in _GENERIC_HEADINGS and sl.tokens >= 25
+                    and meta_count < len(lines)):
+                score += min(8.0, 3.0 + sum(idf.get(t, 0.0) for t in set(words)))
         # Prioritize compact, dense validated fact groups (structured Key: Value lines
         # with concrete values/dates) when the query asks for multiple attributes.
         if sl.kind != "table" and len(terms) >= 4 and len(evidence.hits) >= 2 and sl.tokens <= 360:
