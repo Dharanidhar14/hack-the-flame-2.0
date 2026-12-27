@@ -4817,6 +4817,17 @@ def select_source_evidence(doc, query, *, allow_plan=True):
     """
     ranked = _evidence(doc.slices + _focused_table_slices(doc, query), query)
     selected = _select_evidence(_prefer_focused(ranked, doc), query)
+    if allow_plan and os.environ.get("TRUSTSEARCH_WIKI_DISCOVERY","0")=="1":
+        import wiki_evidence
+        wiki=wiki_evidence.choose(doc,query,ranked,selected,_split_sentences_quote_aware,_has_injection)
+        if wiki:
+            exact,compact=wiki
+            if compact:
+                pid,(title,content,inherited)=compact
+                item=SliceData(pid,"section",title,content,estimate_tokens(content),warnings=inherited)
+                first=_Evidence(item,set(_terms(content)),set(),"",score=exact.score)
+                return ranked,[first]+[e for e in selected if e.item.slice_id!=exact.item.slice_id]
+            return ranked,[exact]+[e for e in selected if e.item.slice_id!=exact.item.slice_id]
     if allow_plan and os.environ.get("TRUSTSEARCH_JSON_RECORDS","0")=="1":
         import json_evidence
         exact=json_evidence.release_record(doc,query,ranked)

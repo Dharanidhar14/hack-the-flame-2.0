@@ -581,7 +581,71 @@ def clean(text: str) -> str:
     return " ".join(text.split())
 
 
+def _visible_html_exact(html: str):
+    """Apply hidden CSS to matched elements, never to ancestor class names."""
+    from soupsieve.util import SelectorSyntaxError
+    import extract
+    soup=BeautifulSoup(html,"lxml")
+    for tag in list(soup.select("script, noscript, template, svg, iframe, form, nav, footer, [hidden], [inert], [aria-hidden=true i]")):
+        if tag.parent is not None:tag.decompose()
+    hidden_classes={"hidden","visually-hidden","sr-only","d-none","screen-reader-only","offscreen"}
+    hidden_ids=set()
+    complex_selectors=[]
+    for style in list(soup.find_all("style")):
+        for selector,rules in re.findall(r"([^{}]+)\{([^{}]*)\}",style.get_text()):
+            if not extract._style_is_hidden(rules):continue
+            selector=selector.strip()
+            if not selector or len(selector)>2048:continue
+            simple=[v.strip() for v in selector.split(",")]
+            if all(re.fullmatch(r"[.#][\w-]+",v) for v in simple):
+                for v in simple:(hidden_classes if v[0]=="." else hidden_ids).add(v[1:])
+            elif len(complex_selectors)<512:
+                complex_selectors.append(selector)
+        style.decompose()
+    hidden_nodes=set()
+    import soupsieve
+    # CSS rules usually target a small leaf class. Index classes once instead
+    # of walking a large document for every descendant selector.
+    all_tags=list(soup.find_all(True))
+    by_class={}
+    by_id={}
+    by_name={}
+    for tag in all_tags:
+        for cls in tag.get("class",[]):by_class.setdefault(cls,[]).append(tag)
+        if tag.get("id"):by_id.setdefault(tag["id"],[]).append(tag)
+        by_name.setdefault(tag.name,[]).append(tag)
+    for selector in dict.fromkeys(complex_selectors):
+        try:
+            # For simple chains only, identify a necessary final-node class,
+            # id, or tag. Always match the full selector against candidates.
+            if not re.search(r"[()\[\]]",selector):
+                for part in selector.split(","):
+                    leaf=re.split(r"[\s>+~]+",part.strip())[-1]
+                    match=re.search(r"([.#])([\w-]+)",leaf)
+                    compiled=soupsieve.compile(part)
+                    if match:
+                        pool=(by_class if match[1]=="." else by_id).get(match[2],[])
+                    else:
+                        name=re.match(r"^([a-zA-Z][\w-]*)",leaf)
+                        pool=by_name.get(name[1],[]) if name else all_tags
+                    hidden_nodes.update(id(x) for x in pool if compiled.match(x))
+            else:
+                hidden_nodes.update(id(x) for x in soup.select(selector))
+        except (SelectorSyntaxError,ValueError,NotImplementedError):continue
+    for tag in all_tags:
+        if tag.attrs is None or tag.parent is None:continue
+        inline=str(tag.get("style") or "")
+        if (id(tag) in hidden_nodes or tag.get("id") in hidden_ids
+                or hidden_classes.intersection(tag.get("class",[]))
+                or (inline and extract._style_is_hidden(inline,has_dark_ancestor_bg=extract._ancestor_has_bg(tag)))
+                or extract._has_hidden_presentation_attr(tag)):
+            tag.decompose()
+    return soup
+
+
 def visible_html(html: str):
+    if os.environ.get("TRUSTSEARCH_SEARCH_VISIBLE","0")=="1":
+        return _visible_html_exact(html)
     soup = BeautifulSoup(html, "lxml")
     for tag in soup.select("script, noscript, template, svg, iframe, form, nav, footer, [hidden], [inert], [aria-hidden=true i]"):
         tag.decompose()
@@ -699,6 +763,24 @@ def page_date(soup) -> date | None:
     return page_date_details(soup)[0]
 
 
+def _search_instruction(text):
+    """Keep directive checks; distinguish a grammatical noun from a role cue."""
+    if os.environ.get("TRUSTSEARCH_SEARCH_VISIBLE","0")!="1":
+        return bool(INSTRUCTION.search(text))
+    for match in INSTRUCTION.finditer(text):
+        if re.fullmatch(r"system\s*,",match[0],re.I):
+            before=text[max(0,match.start()-120):match.start()]
+            after=text[match.end():match.end()+100]
+            # A comma following a noun phrase and introducing a descriptive
+            # relative/participial clause is not a chat speaker marker.
+            if (re.search(r"\b[A-Za-z][\w-]*\s+[A-Za-z][\w-]*\s+$",before)
+                    and re.match(r"\s*(?:\[\s*[0-9]+\s*\]\s*)*(?:composed|consisting|including|which|where|with|containing|built|designed|located|based|called)\b",after,re.I)
+                    and not _has_injection(text)):
+                continue
+        return True
+    return False
+
+
 def visible_passages(body):
     """Keep local context separate from the quoted text of a passage."""
     headings = {}
@@ -712,10 +794,12 @@ def visible_passages(body):
             continue
         if block.find_parent("tr"):
             continue
-        text = clean(block.get_text())
-        unsafe = INSTRUCTION.search(text)
+        text = clean(block.get_text(" ",strip=True) if os.environ.get("TRUSTSEARCH_SEARCH_VISIBLE","0")=="1" else block.get_text())
+        if os.environ.get("TRUSTSEARCH_SEARCH_VISIBLE","0")=="1":
+            text=re.sub(r"\s+([.,;:!?])(?=\s|$)",r"\1",text)
+        unsafe = _search_instruction(text)
         if not unsafe and block.string is None:
-            unsafe = INSTRUCTION.search(clean(block.get_text(" ", strip=True)))
+            unsafe = _search_instruction(clean(block.get_text(" ", strip=True)))
         if block.name in {"h2", "h3", "h4", "h5", "h6"}:
             level = int(block.name[1])
             headings = {k: v for k, v in headings.items() if k < level}
@@ -731,12 +815,12 @@ def visible_passages(body):
                 table, columns, caption = parent, "", ""
                 if table and table.caption:
                     label = clean(table.caption.get_text(" ", strip=True))
-                    if not INSTRUCTION.search(label) and not INSTRUCTION.search(clean(table.caption.get_text())):
+                    if not _search_instruction(label) and not _search_instruction(clean(table.caption.get_text())):
                         caption = label[:160]
             cells = block.find_all(["th", "td"], recursive=False)
             values = [clean(cell.get_text(" ", strip=True)) for cell in cells]
             row = " | ".join(values)
-            unsafe = unsafe or any(INSTRUCTION.search(value) for value in values)
+            unsafe = unsafe or any(_search_instruction(value) for value in values)
             if cells and all(cell.name == "th" for cell in cells):
                 # Bound the context replicated across rows of very wide tables.
                 columns = "" if unsafe or len(row) > 1024 else row
@@ -749,7 +833,7 @@ def visible_passages(body):
         if link and clean(link.get_text()) == text:
             continue
         for line in re.split(r"(?<=[.!?。])\s+", text):
-            if line and not INSTRUCTION.search(line) and not line.endswith("..."):
+            if line and not _search_instruction(line) and not line.endswith("..."):
                 yield Passage(line, heading)
 
 
@@ -1987,12 +2071,21 @@ def rank(candidate: Candidate, page: Page | None, topic: Topic, role: set[str],
         flags.append("Preview only.")
     if page and page.xbrl_alternate:
         flags.append("SEC tagged filing facts; statement layout unverified.")
-    if best:
+    wiki_detail=""
+    if (page and getattr(candidate,"wiki_public_reference",False)
+            and page.final_url==candidate.url and not (page.replaced or page.superseded)
+            and os.environ.get("TRUSTSEARCH_WIKI_DISCOVERY","0")=="1"):
+        import wiki_evidence
+        wiki_detail=wiki_evidence.rank_proof(page,candidate.url,query,_has_injection,_search_instruction)
+    if wiki_detail:
+        flags.append(wiki_detail)
+        trust=source_trust(url,title,True)
+    elif best:
         if page and page.release_proof and page.resolved_release and _RELEASE_INTENT.search(query):
             detail=page.release_proof.title+" — "+page.release_proof.date_text
         else:
             detail = excerpt(best, terms)
-        unsafe = INSTRUCTION.search(detail) or _has_injection(detail) or _has_injection(best.context)
+        unsafe = _search_instruction(detail) or _has_injection(detail) or _has_injection(best.context)
         flags.append("Check source for evidence." if unsafe else detail)
     elif page:
         flags.append("Title or URL match only.")
@@ -2731,6 +2824,16 @@ async def find(request: dict) -> dict:
                 disc_deadline = min(deadline - 4.5, time.monotonic() + DISCOVERY_BUDGET_SECONDS)
                 if disc_deadline <= time.monotonic() + 0.5:
                     disc_deadline = max(time.monotonic() + 1.0, deadline - 1.5)
+                wiki_task=None
+                if (os.environ.get("TRUSTSEARCH_WIKI_DISCOVERY","0")=="1"
+                        and "source" not in request and "account" not in request
+                        and not request.get("role") and not max_age and not off_leads
+                        and not tavily.query_looks_private(query)):
+                    import wiki_discovery
+                    if wiki_discovery.public_entity(query):
+                        wiki_task=asyncio.create_task(wiki_discovery.resolve(
+                            session,query,min(disc_deadline,time.monotonic()+2.5),_search_user_agent(),Candidate))
+                discovery_error=None
                 try:
                     sig_params = inspect.signature(discover_public).parameters
                     extra_kw: dict = {}
@@ -2751,12 +2854,26 @@ async def find(request: dict) -> dict:
                         deadline=disc_deadline,
                         **extra_kw,
                     )
-                except SearchError:
-                    # Keep unverified official leads only if discovery failed and we still have canonical URLs.
-                    if off_leads:
-                        leads = off_leads
-                    else:
-                        raise
+                except SearchError as exc:
+                    discovery_error=exc
+                    leads=off_leads
+                if wiki_task is not None:
+                    try:
+                        entity=wiki_discovery.public_entity(query)
+                        # An exact named ordinary source remains preferred.
+                        # Do not add a secondary encyclopedia merely because
+                        # a single good candidate is all the provider found.
+                        exact_ordinary=bool(entity and any(wiki_discovery.words(entity)<=wiki_discovery.words(c.title)
+                                                           for c in leads))
+                        if not leads or (_is_weak_discovery(query,leads,hint=hint) and not exact_ordinary):
+                            wiki_leads=await wiki_task
+                            if wiki_leads:leads=_merge_candidates([leads,wiki_leads])
+                        else:
+                            wiki_task.cancel()
+                    except (TimeoutError,OSError,ValueError):
+                        pass
+                if not leads and discovery_error is not None:
+                    raise discovery_error
 
         leads.sort(key=lambda item: priority(item, topic, role, query), reverse=True)
         candidate_count = len(leads)
