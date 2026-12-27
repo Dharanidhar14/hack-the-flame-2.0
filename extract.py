@@ -4777,6 +4777,11 @@ def select_source_evidence(doc, query, *, allow_plan=True):
     """
     ranked = _evidence(doc.slices + _focused_table_slices(doc, query), query)
     selected = _select_evidence(_prefer_focused(ranked, doc), query)
+    if os.environ.get("TRUSTSEARCH_SEC_PRINTED_ROWS","0")=="1":
+        import finance_rows
+        printed=finance_rows.select(doc,query,ranked)
+        if printed:
+            return ranked,[printed]+[e for e in selected if e.item.slice_id!=printed.item.slice_id]
     if os.environ.get("TRUSTSEARCH_NOBEL_CATALOG","0")=="1" and re.search(r"\bnobel\b",query,re.I):
         import nobel_catalog
         compact=nobel_catalog.facts_slice(doc)
@@ -4793,6 +4798,20 @@ def select_source_evidence(doc, query, *, allow_plan=True):
         exact = _unique_qualified_definition(ranked, query)
         if exact and (not selected or selected[0].item.kind == "section"):
             return ranked, [exact]+[e for e in selected if e.item.slice_id != exact.item.slice_id]
+        # For comparisons across distinct exact Sphinx object pages, global
+        # query compaction can discard a definition from the correct page.
+        # Retain the original full selected section rather than substitute
+        # a shorter parameter description with different evidence.
+        import api_catalog
+        names=api_catalog.symbols(query)
+        if len(names)==2:
+            from urllib.parse import urlsplit
+            parsed=urlsplit(doc.url)
+            for name in names:
+                root=api_catalog.ROOTS[name.split('.')[0]][1]
+                if (parsed.scheme=='https' and parsed.netloc==urlsplit(root).netloc
+                        and parsed.path.rsplit('/',1)[-1]==name+'.html'):
+                    return ranked,selected
         import passage_plan
         order = selected[:1] + [e for e in ranked if selected and e.item is not selected[0].item]
         plan = passage_plan.choose(doc, order, query, _terms, _split_sentences_quote_aware, _has_injection)

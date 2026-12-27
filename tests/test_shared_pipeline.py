@@ -86,3 +86,13 @@ def test_hard_fetch_limit_preserves_fast_verified_page():
 def test_shared_verifier_ignores_private_or_dynamic():
     assert shared_pipeline.verify(URL+'?session=x',HTML,'capacity') is None
     assert shared_pipeline.verify(URL,'<html><body><script src="/app.js"></script><p>Loading results...</p></body></html>','capacity') is None
+
+def test_pair_exact_catalog_page_keeps_source_definition(monkeypatch):
+    import passage_plan
+    monkeypatch.setenv("TRUSTSEARCH_SHARED_PIPELINE","1")
+    def unexpected(*a,**kw):raise AssertionError("must preserve original section for exact separate object")
+    monkeypatch.setattr(passage_plan,"choose",unexpected)
+    doc=extract.extract_document_from_html("<html><main><h1>matplotlib.pyplot.example</h1><p>The input values are interpreted as unique measurements. Each measurement defines a plotted point.</p></main></html>","https://matplotlib.org/stable/api/_as_gen/matplotlib.pyplot.example.html")
+    query="Compare matplotlib.pyplot.example input values and matplotlib.pyplot.other step positions."
+    _, selected=extract.select_source_evidence(doc,query)
+    assert selected and "unique measurements" in selected[0].item.content

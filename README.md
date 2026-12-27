@@ -75,3 +75,6 @@ $env:TRUSTSEARCH_ENABLE_TAVILY = '0'
 The adapters default off until enabled, and the candidate is NOT an official
 graded result. No API key is needed for the public-source controlled replays.
 Do not use an official grading launcher for local verification.
+
+## V6 follow-up (local candidate)
+Set `TRUSTSEARCH_SEC_PRINTED_ROWS=1` in addition to the V5 flags for exact printed SEC financial row selection. This is a narrow optional addition: exact row labels, requested year headers and units must agree in the same existing table; contradictory rows are not promoted. Actual filing HTML remains preferred. Exact two-symbol public Sphinx comparison pages retain the original definition section rather than risky global query compaction.
