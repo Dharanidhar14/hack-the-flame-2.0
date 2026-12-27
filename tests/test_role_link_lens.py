@@ -121,3 +121,10 @@ def test_pointer_stub_does_not_beat_concrete_pricing_evidence():
     s_price, h_price = search.rank(price_lead, price_page, topic, role, today, None, role_discovery=bool(hint), query="Acme")
     assert s_price > s_stub
     assert "$25 per month" in h_price["why"]
+
+
+def test_lens_rejects_hidden_ancestor_query_side_effect_and_shared_tenant():
+    assert not search._same_registrable_domain("https://tenant-a.github.io/", "https://tenant-b.github.io/pricing")
+    assert search._same_registrable_domain("https://orchid.example/", "https://docs.orchid.example/pricing")
+    html='<div style="display:none"><a href="/pricing/hidden">Pricing</a></div><a href="/pricing?logout=1">Pricing</a><a href="/account/pricing">Pricing</a><a href="/pricing">Pricing</a>'
+    assert [c.url for c in search._extract_role_links(html,"https://orchid.example/","pricing")]==["https://orchid.example/pricing"]

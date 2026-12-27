@@ -1426,7 +1426,17 @@ def _same_registrable_domain(base_url: URL | str, target_url: URL | str) -> bool
     label = _registrable_label(h1)
     if len(label.replace("-", "")) < 3 or label in _GENERIC_HOST_LABELS:
         return False
-    return (h2 == reg1 or h2.endswith("." + reg1))
+    # Same host is safe for this public navigation lens. Cross-subdomain traversal is
+    # restricted to the apex and conventional first-party documentation hosts; never
+    # treat sibling tenants on a hosting/public-suffix service as the same organization.
+    if h1 == h2:
+        return True
+    if reg1 in {"github.io", "gitlab.io", "pages.dev", "vercel.app", "netlify.app", "appspot.com", "azurewebsites.net", "herokuapp.com", "blogspot.com", "wordpress.com"}:
+        return False
+    prefixes = {"www", "docs", "developer", "developers", "support", "help", "security", "trust"}
+    def conventional(host: str) -> bool:
+        return host == reg1 or (host.endswith("." + reg1) and host[:-(len(reg1)+1)] in prefixes)
+    return conventional(h1) and conventional(h2)
 
 
 _POINTER_STUB_RE = re.compile(
@@ -1485,7 +1495,10 @@ def _extract_role_links(html: str, base_url: str, hint: str, *, limit: int = 2) 
             target = web_url(addr)
         except (ValueError, UnicodeError):
             continue
-        if target.scheme != "https" or not _same_registrable_domain(base, target):
+        if (target.scheme != "https" or target.query or target.fragment or not _same_registrable_domain(base, target)
+                or re.search(r"(?:^|/)(?:login|logout|sign[-_]?in|sign[-_]?up|account|checkout|delete|unsubscribe|admin)(?:/|$)", target.path, re.I)):
+            continue
+        if any(HIDDEN.search(re.sub(r"\s+", "", str(parent.get("style") or ""))) for parent in link.parents if getattr(parent, "attrs", None)):
             continue
         if _ASSET_EXT_RE.search(target.path) or (target.path in {"", "/"} and not target.query):
             continue
@@ -2664,7 +2677,7 @@ async def find(request: dict) -> dict:
                 to_fetch.append(lead)
         safe_role_hint = (
             _safe_public_hint(hint)
-            if (not source and "account" not in request and not tavily.query_looks_private(query))
+            if ("source" not in request and "account" not in request and not tavily.query_looks_private(query))
             else ""
         )
         if to_fetch:
@@ -2685,7 +2698,7 @@ async def find(request: dict) -> dict:
         # public generic role queries only, strictly inside existing deadline and 14-fetch cap).
         if (
             safe_role_hint
-            and not source
+            and "source" not in request
             and "account" not in request
             and not tavily.query_looks_private(query)
             and (deadline - time.monotonic()) >= 1.5
@@ -2702,6 +2715,7 @@ async def find(request: dict) -> dict:
             )
             if not has_role_ev:
                 follow_pairs: list[tuple[URL, Candidate]] = []
+                follow_budget = max(0, min(2, 14 - len(leads)))
                 for l, p in zip(leads, pages):
                     if not p or not p.role_links or not p.final_url:
                         continue
@@ -2713,6 +2727,8 @@ async def find(request: dict) -> dict:
                     if not (host_match(lead_url, topic) and _same_registrable_domain(lead_url, parent_url)):
                         continue
                     for cand in p.role_links:
+                        if len(follow_pairs) >= follow_budget:
+                            break
                         try:
                             cu = web_url(cand.url)
                         except (ValueError, UnicodeError):
@@ -2722,9 +2738,9 @@ async def find(request: dict) -> dict:
                             continue
                         fetched_keys.add(ck)
                         follow_pairs.append((parent_url, cand))
-                        if len(follow_pairs) >= 2:
+                        if len(follow_pairs) >= follow_budget:
                             break
-                    if len(follow_pairs) >= 2:
+                    if len(follow_pairs) >= follow_budget:
                         break
                 if follow_pairs:
                     follow_deadline = max(time.monotonic() + 0.5, deadline - 1.5)
